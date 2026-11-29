@@ -76,7 +76,7 @@ type BenchmarkService struct {
 func NewBenchmarkService(output_path string) (BenchmarkService, error) {
 	file, err := os.OpenFile(output_path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	return BenchmarkService{
-		reqReportChan: make(chan commandReport, 100),
+		reqReportChan: make(chan commandReport, 65536),
 		dropped:       &atomic.Int64{},
 		output_file:   file,
 	}, err
