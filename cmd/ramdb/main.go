@@ -37,7 +37,7 @@ func newEngine(name string) (db.DBEngine, func(), error) {
 	}
 }
 
-func run_server(addr string, benchmark_output string, engine string) {
+func run_server(addr string, benchmark_output string, engine string, workers int) {
 	engineDB, closeEngine, err := newEngine(engine)
 	if err != nil {
 		log.Fatal("Erro ao iniciar engine: ", err)
@@ -61,7 +61,7 @@ func run_server(addr string, benchmark_output string, engine string) {
 
 	serv := server.Server{
 		ListenAddress:         addr,
-		MaxConnections:        100,
+		MaxConnections:        workers,
 		MessageMaxSize:        4096,
 		RequestHandleCallback: cmdHandler.Handle,
 		BenchmarkClient:       bench.GetBenchmarkClient(),
@@ -78,14 +78,18 @@ func main() {
 	port := flag.Int("port", 0, "porta em que o servidor escuta em todas as interfaces; se informada, substitui -addr")
 	engine := flag.String("engine", "lsm", "motor de armazenamento: lsm (InMemEngine), pure (PureMemEngine) ou sqlite (InDiskEngine)")
 	benchmark_output := flag.String("benchmark-output", "benchmark.log", "arquivo onde as métricas de benchmark são escritas")
+	workers := flag.Int("workers", 100, "goroutines que atendem conexões; é o máximo de clientes conectados ao mesmo tempo")
 	flag.Parse()
+	if *workers < 1 {
+		log.Fatalf("-workers precisa ser >= 1: %d", *workers)
+	}
 	if *port != 0 {
 		if *port < 1 || *port > 65535 {
 			log.Fatalf("-port inválida: %d", *port)
 		}
 		*addr = fmt.Sprintf(":%d", *port)
 	}
-	run_server(*addr, *benchmark_output, *engine)
+	run_server(*addr, *benchmark_output, *engine, *workers)
 }
 
 /*

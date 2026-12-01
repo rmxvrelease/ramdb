@@ -1,0 +1,7 @@
+engine,version,commit,answered_per_s,client_rt_mean_us
+pure,conn. per request,a0db3db,23658,2672
+lsm,conn. per request,a0db3db,12481,5116
+sqlite,conn. per request,a0db3db,22632,2799
+pure,keep-alive,55ac82d,515265,123
+lsm,keep-alive,55ac82d,13437,4761
+sqlite,keep-alive,55ac82d,152014,420

@@ -1,0 +1,5 @@
+engine,pool,clients,duration_s,full,answered_per_s
+pure,32,32,4,0,463095
+pure,32,64,4,686390,213775
+pure,8,8,4,0,341758
+pure,8,64,4,698895,188044

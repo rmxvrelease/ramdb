@@ -1,1 +1,13 @@
 demo
+.venv/
+__pycache__/
+ramdb
+ramdb-cli
+ramdb-span
+ramdb-top
+ramdb-spam
+database.sqlite
+database.sqlite-shm
+database.sqlite-wal
+benchmark.log
+database.aof
