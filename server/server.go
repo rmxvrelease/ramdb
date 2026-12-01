@@ -94,7 +94,6 @@ func parseRequest(reader *bfreader.BufferedReader[byte], max_msg_length int) (Re
 	request_id := binary.LittleEndian.Uint32(char_buffer[4:])
 	msg_body_buffer := make([]byte, msg_length)
 	n, err = reader.ReadExact(msg_body_buffer)
-	fmt.Printf("Eu gosto de batata. len %d,  id %d content %s\n", msg_length, request_id, string(msg_body_buffer))
 	if err != nil {
 		return Request{}, err
 	} else {

@@ -1,13 +1,50 @@
-demo
-.venv/
-__pycache__/
+@'
+# Binários compilados e diretórios de saída
 ramdb
+ramdb.exe
 ramdb-cli
-ramdb-span
+ramdb-cli.exe
 ramdb-top
+ramdb-top.exe
 ramdb-spam
+ramdb-spam.exe
+ramdb-span
+bin/
+dist/
+*.exe
+*.test
+*.out
+
+# Bancos, logs e dados temporários de execução
+*.aof
+*.log
+*.sst
+sstable_*.data
+*.sqlite
+*.sqlite-*
+*.db
 database.sqlite
 database.sqlite-shm
 database.sqlite-wal
 benchmark.log
 database.aof
+data/
+demo
+
+# Python / Scripts auxiliares
+.venv/
+__pycache__/
+
+# Documentação gerada (MkDocs)
+site/
+
+# Sistema operacional e IDEs
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+'@ | Set-Content -Path .gitignore -Encoding UTF8
