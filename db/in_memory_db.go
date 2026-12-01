@@ -1,4 +1,4 @@
-package db
+﻿package db
 
 import (
 	"bytes"
@@ -19,12 +19,12 @@ import (
 // foi removida.
 var ErrKeyNotFound = errors.New("chave não encontrada")
 
-// errTombstone é usado internamente pelas camadas da LSM (RBTree e SSTable) para
+// errTombstone é usado internamente pelas camadas da LSM (BWTree e SSTable) para
 // avisar que a chave foi removida e que a busca não deve continuar nas camadas
 // mais antigas. InMemEngine.Get o converte em ErrKeyNotFound.
 var errTombstone = errors.New("internal: tombstone")
 
-// KVPair é a struct usada pelo rbtree.go e sstable.go
+// KVPair é a struct usada pelo bwtree.go e sstable.go
 type KVPair struct {
 	Key       []byte
 	Value     []byte
@@ -104,10 +104,10 @@ func (t *ssTable) markDeletedAndRelease() {
 type InMemEngine struct {
 	mu             sync.RWMutex
 	flushCond      *sync.Cond
-	activeTree     *RBTree
-	immutableTrees []*RBTree    // da mais antiga para a mais nova
+	activeTree     *BWTree
+	immutableTrees []*BWTree    // da mais antiga para a mais nova
 	sstables       []*ssTable   // catálogo do disco, do mais antigo para o mais novo
-	flushCh        chan *RBTree // capacidade igual a maxImmutableTables
+	flushCh        chan *BWTree // capacidade igual a maxImmutableTables
 	diskLookups    atomic.Int64 // quantas vezes o Get precisou abrir um SSTable
 }
 
@@ -115,9 +115,9 @@ type InMemEngine struct {
 func NewInMemEngine() *InMemEngine {
 	sstables := loadSSTables()
 	e := &InMemEngine{
-		activeTree: NewRBTree(),
+		activeTree: NewBWTree(),
 		sstables:   sstables,
-		flushCh:    make(chan *RBTree, maxImmutableTables),
+		flushCh:    make(chan *BWTree, maxImmutableTables),
 	}
 	e.flushCond = sync.NewCond(&e.mu)
 	go e.compactionWorker()
@@ -206,7 +206,7 @@ func newFilterFromKeys(keys [][]byte) *BloomFilter {
 //
 // Fluxo de chamadas:
 //   - Iniciada por: NewInMemEngine
-//   - Chama: (*RBTree).GetAllInOrder, NewBloomFilter, WriteSSTable, newSSTableEntry
+//   - Chama: (*BWTree).GetAllInOrder, NewBloomFilter, WriteSSTable, newSSTableEntry
 func (e *InMemEngine) flushWorker() {
 	for treeToFlush := range e.flushCh {
 		orderedData := treeToFlush.GetAllInOrder()
@@ -323,7 +323,7 @@ func (e *InMemEngine) compactionWorker() {
 //
 // Fluxo de chamadas:
 //   - Chamada por: (*InMemEngine).Put, (*InMemEngine).Delete
-func (e *InMemEngine) maybeRotateMemTable(fullTree *RBTree) {
+func (e *InMemEngine) maybeRotateMemTable(fullTree *BWTree) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -336,7 +336,7 @@ func (e *InMemEngine) maybeRotateMemTable(fullTree *RBTree) {
 	}
 
 	e.immutableTrees = append(e.immutableTrees, fullTree)
-	e.activeTree = NewRBTree()
+	e.activeTree = NewBWTree()
 	e.flushCh <- fullTree
 }
 
@@ -348,11 +348,11 @@ func (e *InMemEngine) maybeRotateMemTable(fullTree *RBTree) {
 //   - value: valor.
 //
 // Retorno:
-//   - error: erro devolvido pela RBTree (sempre nil na implementação atual).
+//   - error: erro devolvido pela BWTree (sempre nil na implementação atual).
 //
 // Fluxo de chamadas:
 //   - Chamada por: (*CommandHandler).Handle (handler/handler.go), via db.DBEngine
-//   - Chama: (*RBTree).Put, (*RBTree).Len, (*InMemEngine).maybeRotateMemTable
+//   - Chama: (*BWTree).Put, (*BWTree).Len, (*InMemEngine).maybeRotateMemTable
 func (e *InMemEngine) Put(key []byte, value []byte) error {
 	e.mu.RLock()
 	active := e.activeTree
@@ -383,11 +383,11 @@ func (e *InMemEngine) Put(key []byte, value []byte) error {
 //
 // Fluxo de chamadas:
 //   - Chamada por: (*CommandHandler).Handle (handler/handler.go), via db.DBEngine
-//   - Chama: (*RBTree).Get, (*BloomFilter).MightContain, FindInSSTable, (*ssTable).acquire, (*ssTable).release
+//   - Chama: (*BWTree).Get, (*BloomFilter).MightContain, FindInSSTable, (*ssTable).acquire, (*ssTable).release
 func (e *InMemEngine) Get(key []byte) ([]byte, error) {
 	e.mu.RLock()
 	active := e.activeTree
-	immutables := make([]*RBTree, len(e.immutableTrees))
+	immutables := make([]*BWTree, len(e.immutableTrees))
 	copy(immutables, e.immutableTrees)
 	tables := make([]*ssTable, len(e.sstables))
 	copy(tables, e.sstables)
@@ -446,11 +446,11 @@ func (e *InMemEngine) Get(key []byte) ([]byte, error) {
 //   - key: chave a remover.
 //
 // Retorno:
-//   - error: erro devolvido pela RBTree (sempre nil na implementação atual).
+//   - error: erro devolvido pela BWTree (sempre nil na implementação atual).
 //
 // Fluxo de chamadas:
 //   - Chamada por: (*CommandHandler).Handle (handler/handler.go), via db.DBEngine
-//   - Chama: (*RBTree).PutTombstone, (*RBTree).Len, (*InMemEngine).maybeRotateMemTable
+//   - Chama: (*BWTree).PutTombstone, (*BWTree).Len, (*InMemEngine).maybeRotateMemTable
 func (e *InMemEngine) Delete(key []byte) error {
 	e.mu.RLock()
 	active := e.activeTree

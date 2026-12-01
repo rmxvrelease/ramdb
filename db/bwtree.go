@@ -1,4 +1,4 @@
-package db
+﻿package db
 
 import (
 	"bytes"
@@ -6,18 +6,18 @@ import (
 	"sync/atomic"
 )
 
-// Color representa a cor de um nó na Árvore Rubro-Negra (Red ou Black),
+// Color representa a cor de um nó na Árvore Azul e Branca (Blue ou White),
 // usada para manter o balanceamento O(log n) após inserções.
 type Color bool
 
 const (
-	// Red identifica um nó vermelho na Árvore Rubro-Negra.
-	Red Color = true
-	// Black identifica um nó preto na Árvore Rubro-Negra.
-	Black Color = false
+	// Blue identifica um nó azul na Árvore Azul e Branca.
+	Blue Color = true
+	// White identifica um nó branco na Árvore Azul e Branca.
+	White Color = false
 )
 
-// Node representa um nó individual da Árvore Rubro-Negra armazenando um par
+// Node representa um nó individual da Árvore Azul e Branca armazenando um par
 // chave-valor, sua cor, ponteiros estruturais e a flag de remoção lógica.
 type Node struct {
 	Key       []byte
@@ -29,27 +29,27 @@ type Node struct {
 	Tombstone bool
 }
 
-// RBTree implementa uma Árvore Rubro-Negra thread-safe utilizada como MemTable
+// BWTree implementa uma Árvore Azul e Branca thread-safe utilizada como MemTable
 // ativa e imutável pelo InMemEngine.
 //
 // Mantém as chaves em ordem lexicográfica para permitir flush ordenado
 // em arquivos SSTable e protege acessos concorrentes com sync.RWMutex.
-type RBTree struct {
+type BWTree struct {
 	Root  *Node
 	mu    sync.RWMutex
 	Size  int
 	count atomic.Int64
 }
 
-// NewRBTree inicializa e devolve uma Árvore Rubro-Negra vazia.
+// NewBWTree inicializa e devolve uma Árvore Azul e Branca vazia.
 //
 // Retorno:
-//   - *RBTree: instância pronta para receber inserções e leituras concorrentes.
+//   - *BWTree: instância pronta para receber inserções e leituras concorrentes.
 //
 // Fluxo de chamadas:
 //   - Chamada por: NewInMemEngine, (*InMemEngine).Put, (*InMemEngine).Delete (in_memory_db.go)
-func NewRBTree() *RBTree {
-	return &RBTree{}
+func NewBWTree() *BWTree {
+	return &BWTree{}
 }
 
 // Get busca o valor associado à chave na árvore sob lock compartilhado de leitura.
@@ -66,7 +66,7 @@ func NewRBTree() *RBTree {
 //
 // Fluxo de chamadas:
 //   - Chamada por: (*InMemEngine).Get (in_memory_db.go)
-func (t *RBTree) Get(key []byte) ([]byte, error) {
+func (t *BWTree) Get(key []byte) ([]byte, error) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
@@ -93,7 +93,7 @@ func (t *RBTree) Get(key []byte) ([]byte, error) {
 //
 // Fluxo de chamadas:
 //   - Chamada por: (*InMemEngine).Put, (*InMemEngine).Delete (in_memory_db.go)
-func (t *RBTree) Len() int {
+func (t *BWTree) Len() int {
 	return int(t.count.Load())
 }
 
@@ -109,8 +109,8 @@ func (t *RBTree) Len() int {
 //
 // Fluxo de chamadas:
 //   - Chamada por: (*InMemEngine).Put (in_memory_db.go)
-//   - Chama: (*RBTree).putInternal
-func (t *RBTree) Put(key []byte, value []byte) error {
+//   - Chama: (*BWTree).putInternal
+func (t *BWTree) Put(key []byte, value []byte) error {
 	return t.putInternal(key, value, false)
 }
 
@@ -128,13 +128,13 @@ func (t *RBTree) Put(key []byte, value []byte) error {
 //
 // Fluxo de chamadas:
 //   - Chamada por: (*InMemEngine).Delete (in_memory_db.go)
-//   - Chama: (*RBTree).putInternal
-func (t *RBTree) PutTombstone(key []byte) error {
+//   - Chama: (*BWTree).putInternal
+func (t *BWTree) PutTombstone(key []byte) error {
 	return t.putInternal(key, nil, true)
 }
 
 // putInternal realiza a inserção padrão em Árvore Binária de Busca sob lock exclusivo,
-// atualizando o nó em caso de chave já existente ou inserindo um novo nó vermelho e
+// atualizando o nó em caso de chave já existente ou inserindo um novo nó azul e
 // disparando o rebalanceamento via insertFixup.
 //
 // Parâmetros:
@@ -146,16 +146,16 @@ func (t *RBTree) PutTombstone(key []byte) error {
 //   - error: sempre nil na implementação atual.
 //
 // Fluxo de chamadas:
-//   - Chamada por: (*RBTree).Put, (*RBTree).PutTombstone (rbtree.go)
-//   - Chama: bytes.Compare, (*RBTree).insertFixup
-func (t *RBTree) putInternal(key, value []byte, isTombstone bool) error {
+//   - Chamada por: (*BWTree).Put, (*BWTree).PutTombstone (bwtree.go)
+//   - Chama: bytes.Compare, (*BWTree).insertFixup
+func (t *BWTree) putInternal(key, value []byte, isTombstone bool) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	newNode := &Node{
 		Key:       key,
 		Value:     value,
-		Color:     Red,
+		Color:     Blue,
 		Tombstone: isTombstone,
 	}
 
@@ -193,26 +193,26 @@ func (t *RBTree) putInternal(key, value []byte, isTombstone bool) error {
 	return nil
 }
 
-// insertFixup restaura as propriedades da Árvore Rubro-Negra após a inserção de um
-// novo nó vermelho, tratando os casos de tio vermelho (recoloração) e tio preto
+// insertFixup restaura as propriedades da Árvore Azul e Branca após a inserção de um
+// novo nó azul, tratando os casos de tio vermelho (recoloração) e tio preto
 // (rotações simples e duplas) e garantindo que a raiz permaneça preta.
 //
 // Parâmetros:
 //   - z: ponteiro para o nó recém-inserido a partir do qual o balanceamento sobe.
 //
 // Fluxo de chamadas:
-//   - Chamada por: (*RBTree).putInternal (rbtree.go)
-//   - Chama: (*RBTree).leftRotate, (*RBTree).rightRotate
-func (t *RBTree) insertFixup(z *Node) {
-	for z.Parent != nil && z.Parent.Color == Red {
+//   - Chamada por: (*BWTree).putInternal (bwtree.go)
+//   - Chama: (*BWTree).leftRotate, (*BWTree).rightRotate
+func (t *BWTree) insertFixup(z *Node) {
+	for z.Parent != nil && z.Parent.Color == Blue {
 		// Se o pai de Z for o filho esquerdo do avô
 		if z.Parent == z.Parent.Parent.Left {
 			y := z.Parent.Parent.Right // y é o tio de z
-			if y != nil && y.Color == Red {
+			if y != nil && y.Color == Blue {
 				// Caso 1: O tio é Vermelho. Recolore pai, tio e avô.
-				z.Parent.Color = Black
-				y.Color = Black
-				z.Parent.Parent.Color = Red
+				z.Parent.Color = White
+				y.Color = White
+				z.Parent.Parent.Color = Blue
 				z = z.Parent.Parent
 			} else {
 				if z == z.Parent.Right {
@@ -221,30 +221,30 @@ func (t *RBTree) insertFixup(z *Node) {
 					t.leftRotate(z)
 				}
 				// Caso 3: Z é filho esquerdo. Rotação à direita no avô.
-				z.Parent.Color = Black
-				z.Parent.Parent.Color = Red
+				z.Parent.Color = White
+				z.Parent.Parent.Color = Blue
 				t.rightRotate(z.Parent.Parent)
 			}
 		} else {
 			// Simétrico: o pai de Z é o filho direito do avô
 			y := z.Parent.Parent.Left // tio
-			if y != nil && y.Color == Red {
-				z.Parent.Color = Black
-				y.Color = Black
-				z.Parent.Parent.Color = Red
+			if y != nil && y.Color == Blue {
+				z.Parent.Color = White
+				y.Color = White
+				z.Parent.Parent.Color = Blue
 				z = z.Parent.Parent
 			} else {
 				if z == z.Parent.Left {
 					z = z.Parent
 					t.rightRotate(z)
 				}
-				z.Parent.Color = Black
-				z.Parent.Parent.Color = Red
+				z.Parent.Color = White
+				z.Parent.Parent.Color = Blue
 				t.leftRotate(z.Parent.Parent)
 			}
 		}
 	}
-	t.Root.Color = Black
+	t.Root.Color = White
 }
 
 // leftRotate executa uma rotação à esquerda em torno do nó x, promovendo seu filho
@@ -254,9 +254,9 @@ func (t *RBTree) insertFixup(z *Node) {
 //   - x: nó pivô da rotação (deve possuir filho direito não nulo).
 //
 // Fluxo de chamadas:
-//   - Chamada por: (*RBTree).insertFixup (rbtree.go)
+//   - Chamada por: (*BWTree).insertFixup (bwtree.go)
 //   - Chama: nenhuma função externa
-func (t *RBTree) leftRotate(x *Node) {
+func (t *BWTree) leftRotate(x *Node) {
 	y := x.Right
 	x.Right = y.Left
 	if y.Left != nil {
@@ -281,9 +281,9 @@ func (t *RBTree) leftRotate(x *Node) {
 //   - x: nó pivô da rotação (deve possuir filho esquerdo não nulo).
 //
 // Fluxo de chamadas:
-//   - Chamada por: (*RBTree).insertFixup (rbtree.go)
+//   - Chamada por: (*BWTree).insertFixup (bwtree.go)
 //   - Chama: nenhuma função externa
-func (t *RBTree) rightRotate(x *Node) {
+func (t *BWTree) rightRotate(x *Node) {
 	y := x.Left
 	x.Left = y.Right
 	if y.Right != nil {
@@ -309,8 +309,8 @@ func (t *RBTree) rightRotate(x *Node) {
 //
 // Fluxo de chamadas:
 //   - Chamada por: (*InMemEngine).flushWorker (in_memory_db.go)
-//   - Chama: (*RBTree).inOrderTraversal
-func (t *RBTree) GetAllInOrder() []KVPair {
+//   - Chama: (*BWTree).inOrderTraversal
+func (t *BWTree) GetAllInOrder() []KVPair {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
@@ -329,9 +329,9 @@ func (t *RBTree) GetAllInOrder() []KVPair {
 //   - result: ponteiro para o slice acumulador onde os KVPair ordenados são anexados.
 //
 // Fluxo de chamadas:
-//   - Chamada por: (*RBTree).GetAllInOrder e recursivamente por (*RBTree).inOrderTraversal (rbtree.go)
-//   - Chama: (*RBTree).inOrderTraversal
-func (t *RBTree) inOrderTraversal(node *Node, result *[]KVPair) {
+//   - Chamada por: (*BWTree).GetAllInOrder e recursivamente por (*BWTree).inOrderTraversal (bwtree.go)
+//   - Chama: (*BWTree).inOrderTraversal
+func (t *BWTree) inOrderTraversal(node *Node, result *[]KVPair) {
 	if node == nil {
 		return
 	}

@@ -1,12 +1,12 @@
-package db
+﻿package db
 
 import (
 	"bytes"
 	"testing"
 )
 
-func TestRBTree_PutAndGet(t *testing.T) {
-	tree := NewRBTree()
+func TestBWTree_PutAndGet(t *testing.T) {
+	tree := NewBWTree()
 
 	err := tree.Put([]byte("linguagem"), []byte("go"))
 	if err != nil {
@@ -36,8 +36,8 @@ func TestRBTree_PutAndGet(t *testing.T) {
 	}
 }
 
-func TestRBTree_MultipleInserts(t *testing.T) {
-	tree := NewRBTree()
+func TestBWTree_MultipleInserts(t *testing.T) {
+	tree := NewBWTree()
 
 	chaves := [][]byte{[]byte("d"), []byte("b"), []byte("a"), []byte("c"), []byte("e")}
 
@@ -49,7 +49,7 @@ func TestRBTree_MultipleInserts(t *testing.T) {
 		t.Errorf("Tamanho da árvore deveria ser 5, recebeu %d", tree.Size)
 	}
 
-	if tree.Root.Color != Black {
+	if tree.Root.Color != White {
 		t.Errorf("A raiz da árvore deve ser sempre Preta")
 	}
 }
