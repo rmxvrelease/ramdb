@@ -1,6 +1,6 @@
 site_name: RamDB — Documentação
 theme:
-  name: material
+  name: mkdocs
   language: pt
   palette:
     - scheme: slate
