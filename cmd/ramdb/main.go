@@ -3,6 +3,7 @@ package main
 import (
 	//"fmt"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"ramdb/aof"
@@ -18,15 +19,39 @@ func (CustomResponse) Fail() error {
 	return nil
 }
 
-func run_server(addr string, benchmark_output string) {
+// newEngine cria o motor de armazenamento escolhido pela flag -engine.
+func newEngine(name string) (db.DBEngine, func(), error) {
+	switch name {
+	case "lsm":
+		return db.NewInMemEngine(), func() {}, nil
+	case "pure":
+		return db.NewPureMemEngine(), func() {}, nil
+	case "sqlite":
+		e, err := db.NewInDiskEngine("database.sqlite")
+		if err != nil {
+			return nil, nil, err
+		}
+		return e, func() { e.Close() }, nil
+	default:
+		return nil, nil, fmt.Errorf("engine desconhecida %q (use lsm, pure ou sqlite)", name)
+	}
+}
+
+func run_server(addr string, benchmark_output string, engine string) {
+	engineDB, closeEngine, err := newEngine(engine)
+	if err != nil {
+		log.Fatal("Erro ao iniciar engine: ", err)
+	}
+	defer closeEngine()
+	log.Printf("Usando engine %s, escutando em %s", engine, addr)
+
 	persistencia, err := aof.NewAOF("database.aof")
 	if err != nil {
 		log.Fatal("Erro ao iniciar AOF:", err)
 	}
 	defer persistencia.Close()
 
-	db := db.NewInMemEngine()
-	cmdHandler := handler.New(db, persistencia)
+	cmdHandler := handler.New(engineDB, persistencia)
 
 	bench, err := benchmarks.NewBenchmarkService(benchmark_output)
 	if err != nil {
@@ -50,9 +75,17 @@ func run_server(addr string, benchmark_output string) {
 
 func main() {
 	addr := flag.String("addr", ":8000", "endereço em que o servidor escuta")
+	port := flag.Int("port", 0, "porta em que o servidor escuta em todas as interfaces; se informada, substitui -addr")
+	engine := flag.String("engine", "lsm", "motor de armazenamento: lsm (InMemEngine), pure (PureMemEngine) ou sqlite (InDiskEngine)")
 	benchmark_output := flag.String("benchmark-output", "benchmark.log", "arquivo onde as métricas de benchmark são escritas")
 	flag.Parse()
-	run_server(*addr, *benchmark_output)
+	if *port != 0 {
+		if *port < 1 || *port > 65535 {
+			log.Fatalf("-port inválida: %d", *port)
+		}
+		*addr = fmt.Sprintf(":%d", *port)
+	}
+	run_server(*addr, *benchmark_output, *engine)
 }
 
 /*

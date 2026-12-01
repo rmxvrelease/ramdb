@@ -59,12 +59,18 @@ func (self totals) sent() int64 {
 	return self.ok + self.app_err + self.full + self.net_err
 }
 
+// answered conta só os requests que o servidor de fato processou e respondeu.
+// "erro app" entra: é uma resposta válida (ex: GET de chave inexistente).
+func (self totals) answered() int64 {
+	return self.ok + self.app_err
+}
+
 func (self totals) String() string {
 	avg := int64(0)
-	if sent := self.sent(); sent > 0 {
-		avg = self.acc_rt_micro / sent
+	if answered := self.answered(); answered > 0 {
+		avg = self.acc_rt_micro / answered
 	}
-	return fmt.Sprintf("enviados %7d | ok %7d | erro app %6d | full %6d | erro rede %6d | rt médio %6d µs",
+	return fmt.Sprintf("enviados %7d | ok %7d | erro app %6d | full %6d | erro rede %6d | rt médio (respondidos) %6d µs",
 		self.sent(), self.ok, self.app_err, self.full, self.net_err, avg)
 }
 
@@ -153,13 +159,15 @@ loop:
 	wg.Wait()
 	total.add(stats.swap())
 	elapsed := time.Since(start)
-	fmt.Printf("\ntotal em %s: %s | %.0f req/s\n",
-		elapsed.Round(time.Millisecond), total, float64(total.sent())/elapsed.Seconds())
+	fmt.Printf("\ntotal em %s: %s | %.0f respondidos/s (%.0f enviados/s)\n",
+		elapsed.Round(time.Millisecond), total,
+		float64(total.answered())/elapsed.Seconds(), float64(total.sent())/elapsed.Seconds())
 }
 
 func worker(ctx context.Context, cfg config, id uint64, permits chan struct{}, stats *counters) {
 	rng := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), id))
 	c := client.New(cfg.addr) // o client não é seguro para uso concorrente: um por worker
+	defer c.Close()
 	value := make([]byte, cfg.value_size)
 	total_weight := cfg.set_weight + cfg.get_weight + cfg.del_weight
 
@@ -188,17 +196,19 @@ func worker(ctx context.Context, cfg config, id uint64, permits chan struct{}, s
 		default:
 			err = c.Del(key)
 		}
-		stats.acc_rt_micro.Add(time.Since(begin).Microseconds())
+		rt := time.Since(begin).Microseconds()
 
 		// O client só devolve erros como texto, então a classificação é pelo
 		// prefixo da mensagem (ver client/client.go).
 		switch {
 		case err == nil:
 			stats.ok.Add(1)
+			stats.acc_rt_micro.Add(rt)
 		case strings.Contains(err.Error(), "sem conexões disponíveis"):
 			stats.full.Add(1)
 		case strings.HasPrefix(err.Error(), "Falha na requisição"):
 			stats.app_err.Add(1)
+			stats.acc_rt_micro.Add(rt)
 		default:
 			stats.net_err.Add(1)
 		}

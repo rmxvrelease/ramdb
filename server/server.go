@@ -43,6 +43,18 @@ func encodeResponse(r Response) []byte {
 	return r.RawData()
 }
 
+// frameResponse monta a resposta no mesmo formato das requisições:
+// padding [0x1 x4] + tamanho do corpo (uint32 LE) + id da requisição (uint32 LE) + corpo.
+// Assim o cliente sabe onde a resposta termina e pode reutilizar a conexão.
+// O id 0 é reservado para mensagens do próprio servidor (ex: "full").
+func frameResponse(request_id uint32, body []byte) []byte {
+	out := make([]byte, 0, 12+len(body))
+	out = append(out, constants.SOH, constants.SOH, constants.SOH, constants.SOH)
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(body)))
+	out = binary.LittleEndian.AppendUint32(out, request_id)
+	return append(out, body...)
+}
+
 // lê de byte a byte do buffer até encontrar a sequência [b01, b01, b01, b01]
 func gotoMessageStart(reader *bfreader.BufferedReader[byte]) error {
 	padding_count := 0
@@ -107,7 +119,7 @@ func (serv *Server) handleConnection(conn net.Conn) {
 			log.Printf("Error decoding request: %s", err.Error())
 			continue
 		}
-		response := encodeResponse(serv.RequestHandleCallback(decoded_request))
+		response := frameResponse(decoded_request.RequestId, encodeResponse(serv.RequestHandleCallback(decoded_request)))
 		n, err := conn.Write(response)
 		resp_time := time.Now()
 		if err != nil || n != len(response) {
@@ -147,7 +159,7 @@ func (serv *Server) StartServing() error {
 		select {
 		case conn_chan <- conn:
 		default:
-			conn.Write([]byte("full"))
+			conn.Write(frameResponse(0, []byte("full")))
 			conn.Close()
 		}
 
