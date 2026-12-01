@@ -37,6 +37,18 @@ func NewInDiskEngine(path string) (*InDiskEngine, error) {
 	return &InDiskEngine{db: conn}, nil
 }
 
+// Put grava o valor da chave na tabela kv, substituindo o anterior se ela já
+// existir (upsert). Um valor nil é gravado como vazio, porque a coluna é NOT NULL.
+//
+// Parâmetros:
+//   - key: chave.
+//   - value: valor.
+//
+// Retorno:
+//   - error: erro devolvido pelo SQLite, se houver.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*CommandHandler).Handle (handler/handler.go), via db.DBEngine
 func (e *InDiskEngine) Put(key []byte, value []byte) error {
 	// nil viraria NULL e violaria o NOT NULL; valor vazio é um valor válido.
 	if value == nil {
@@ -50,6 +62,17 @@ func (e *InDiskEngine) Put(key []byte, value []byte) error {
 	return err
 }
 
+// Get lê o valor da chave na tabela kv.
+//
+// Parâmetros:
+//   - key: chave buscada.
+//
+// Retorno:
+//   - []byte: valor armazenado.
+//   - error: ErrKeyNotFound se a chave não existir, ou erro do SQLite.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*CommandHandler).Handle (handler/handler.go), via db.DBEngine
 func (e *InDiskEngine) Get(key []byte) ([]byte, error) {
 	var value []byte
 	err := e.db.QueryRow(`SELECT value FROM kv WHERE key = ?`, key).Scan(&value)

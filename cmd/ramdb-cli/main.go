@@ -14,6 +14,7 @@ import (
 	"time"
 )
 
+// help é o texto mostrado pelo comando help do cliente interativo.
 const help = `comandos:
   SET <chave> <valor>   grava o valor (pode conter espaços)
   GET <chave>           lê o valor
@@ -21,6 +22,9 @@ const help = `comandos:
   help                  mostra esta ajuda
   exit                  sai (Ctrl+D também)`
 
+// main abre o cliente interativo: lê comandos da entrada padrão (SET, GET, DEL,
+// help, exit), envia cada um ao servidor por um client.Client e imprime a
+// resposta junto com o tempo de ida e volta. Termina com exit, quit ou Ctrl+D.
 func main() {
 	addr := flag.String("addr", ":8000", "endereço do servidor")
 	flag.Parse()

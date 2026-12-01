@@ -87,6 +87,12 @@ func (t *RBTree) Get(key []byte) ([]byte, error) {
 
 	return nil, ErrKeyNotFound
 }
+
+// Len devolve o número de chaves na árvore, contando as tombstones. A leitura é
+// atômica e não usa o lock da árvore.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).Put, (*InMemEngine).Delete (in_memory_db.go)
 func (t *RBTree) Len() int {
 	return int(t.count.Load())
 }

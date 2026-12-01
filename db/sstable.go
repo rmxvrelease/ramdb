@@ -16,11 +16,32 @@ const (
 	sstableIndexInterval        = 32         // 1 entrada de índice a cada 32 registros
 )
 
+// sstableIndexEntry é uma entrada do índice esparso da SSTable: a chave do
+// primeiro registro de um bloco e o offset desse registro no arquivo.
 type sstableIndexEntry struct {
 	key    []byte
 	offset int64
 }
 
+// WriteSSTable grava os pares em um arquivo SSTable novo.
+//
+// O arquivo tem três partes:
+//   - registros: [tombstone: 1 byte][tamChave: u32][chave][tamValor: u32][valor], na ordem recebida;
+//   - índice: [qtd: u32] e uma entrada [tamChave: u32][chave][offset: i64] a cada sstableIndexInterval registros;
+//   - rodapé: [offset do índice: i64][magic "RAMD": u32].
+//
+// Todos os inteiros são little endian. O arquivo é montado em memória e gravado
+// de uma vez.
+//
+// Parâmetros:
+//   - data: pares em ordem crescente de chave; a busca no índice depende dessa ordem.
+//   - filepath: caminho do arquivo a criar.
+//
+// Retorno:
+//   - error: erro de gravação, se houver.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).flushWorker, (*InMemEngine).compactionWorker (in_memory_db.go)
 func WriteSSTable(data []KVPair, filepath string) error {
 	var buf bytes.Buffer
 	index := make([]sstableIndexEntry, 0, (len(data)/sstableIndexInterval)+1)
@@ -79,6 +100,21 @@ func WriteSSTable(data []KVPair, filepath string) error {
 	return nil
 }
 
+// FindInSSTable busca uma chave no arquivo sem lê-lo inteiro: lê o rodapé e o
+// índice, escolhe por busca binária o único bloco que pode conter a chave e
+// percorre só esse bloco.
+//
+// Parâmetros:
+//   - searchKey: chave buscada.
+//   - filepath: caminho do arquivo SSTable.
+//
+// Retorno:
+//   - []byte: valor encontrado.
+//   - error: ErrKeyNotFound se a chave não estiver no arquivo; errTombstone se ela estiver marcada como removida; ou erro de leitura.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).Get (in_memory_db.go)
+//   - Chama: readFooter, readIndex, readAtFull, forEachPair
 func FindInSSTable(searchKey []byte, filepath string) ([]byte, error) {
 	f, err := os.Open(filepath)
 	if err != nil {
@@ -143,6 +179,18 @@ func FindInSSTable(searchKey []byte, filepath string) ([]byte, error) {
 	return nil, ErrKeyNotFound
 }
 
+// ReadSSTableKeys devolve todas as chaves do arquivo, incluindo as de tombstones.
+//
+// Parâmetros:
+//   - filepath: caminho do arquivo SSTable.
+//
+// Retorno:
+//   - [][]byte: chaves na ordem do arquivo.
+//   - error: erro de leitura ou de formato.
+//
+// Fluxo de chamadas:
+//   - Chamada por: loadSSTables (in_memory_db.go), para reconstruir os Bloom filters
+//   - Chama: readSSTableDataSection, forEachPair
 func ReadSSTableKeys(filepath string) ([][]byte, error) {
 	data, err := readSSTableDataSection(filepath)
 	if err != nil {
@@ -157,6 +205,19 @@ func ReadSSTableKeys(filepath string) ([][]byte, error) {
 	return keys, err
 }
 
+// ReadAllFromSSTable lê todos os registros do arquivo, incluindo tombstones.
+// Chaves e valores são copiados, então não dependem do buffer de leitura.
+//
+// Parâmetros:
+//   - filepath: caminho do arquivo SSTable.
+//
+// Retorno:
+//   - []KVPair: pares na ordem do arquivo.
+//   - error: erro de leitura ou de formato.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).compactionWorker (in_memory_db.go)
+//   - Chama: readSSTableDataSection, forEachPair
 func ReadAllFromSSTable(filepath string) ([]KVPair, error) {
 	data, err := readSSTableDataSection(filepath)
 	if err != nil {
@@ -184,6 +245,12 @@ func ReadAllFromSSTable(filepath string) ([]KVPair, error) {
 	return pairs, err
 }
 
+// readSSTableDataSection lê a parte de registros do arquivo, do início até o
+// índice. Devolve nil para um arquivo sem registros.
+//
+// Fluxo de chamadas:
+//   - Chamada por: ReadSSTableKeys, ReadAllFromSSTable
+//   - Chama: readFooter, readAtFull
 func readSSTableDataSection(filepath string) ([]byte, error) {
 	f, err := os.Open(filepath)
 	if err != nil {
@@ -206,6 +273,15 @@ func readSSTableDataSection(filepath string) ([]byte, error) {
 	return data, nil
 }
 
+// readFooter lê e valida o rodapé de 12 bytes no fim do arquivo.
+//
+// Retorno:
+//   - indexOffset: posição em que o índice começa (e os registros terminam).
+//   - fileSize: tamanho total do arquivo.
+//   - err: erro se o arquivo for menor que o rodapé, se o magic não for "RAMD" ou se o offset estiver fora do arquivo.
+//
+// Fluxo de chamadas:
+//   - Chamada por: FindInSSTable, readSSTableDataSection
 func readFooter(f *os.File) (indexOffset int64, fileSize int64, err error) {
 	stat, err := f.Stat()
 	if err != nil {
@@ -229,6 +305,14 @@ func readFooter(f *os.File) (indexOffset int64, fileSize int64, err error) {
 	return indexOffset, fileSize, nil
 }
 
+// readIndex lê o índice esparso, que fica entre indexOffset e o rodapé.
+//
+// Retorno:
+//   - []sstableIndexEntry: entradas em ordem crescente de chave.
+//   - error: erro de leitura ou índice truncado.
+//
+// Fluxo de chamadas:
+//   - Chamada por: FindInSSTable
 func readIndex(f *os.File, indexOffset, fileSize int64) ([]sstableIndexEntry, error) {
 	indexLen := (fileSize - sstableFooterSize) - indexOffset
 	raw := make([]byte, indexLen)
@@ -261,6 +345,11 @@ func readIndex(f *os.File, indexOffset, fileSize int64) ([]sstableIndexEntry, er
 	return entries, nil
 }
 
+// readAtFull lê exatamente len(buf) bytes a partir de offset. Um io.EOF junto
+// com o buffer completo não é tratado como erro.
+//
+// Fluxo de chamadas:
+//   - Chamada por: FindInSSTable, readSSTableDataSection, readFooter, readIndex
 func readAtFull(f *os.File, buf []byte, offset int64) error {
 	n, err := f.ReadAt(buf, offset)
 	if err != nil && !(errors.Is(err, io.EOF) && n == len(buf)) {

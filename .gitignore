@@ -1,4 +1,3 @@
-@'
 # Binários compilados e diretórios de saída
 ramdb
 ramdb.exe
@@ -47,4 +46,3 @@ desktop.ini
 *.swp
 *.swo
 *~
-'@ | Set-Content -Path .gitignore -Encoding UTF8

@@ -17,9 +17,11 @@ import "ramdb/aof"
 
 
 <a name="AOF"></a>
-## type [AOF](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L10-L14>)
+## type [AOF](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L15-L19>)
 
+AOF \(Append\-Only File\) registra em disco, em ordem, os comandos de escrita aceitos pelo servidor \(SET e DEL\).
 
+As gravações não bloqueiam quem chama: Append coloca o comando em um canal com buffer e uma goroutine \(worker\) escreve no arquivo e faz fsync a cada segundo.
 
 ```go
 type AOF struct {
@@ -30,49 +32,93 @@ type AOF struct {
 ```
 
 <a name="NewAOF"></a>
-### func [NewAOF](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L16>)
+### func [NewAOF](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L34>)
 
 ```go
 func NewAOF(path string) (*AOF, error)
 ```
 
+NewAOF abre \(ou cria\) o arquivo de log em modo append e inicia a goroutine de gravação.
 
+Parâmetros:
+
+- path: caminho do arquivo AOF \(o servidor usa "database.aof"\).
+
+Retorno:
+
+- \*AOF: instância pronta para receber comandos via Append.
+- error: erro de abertura do arquivo, se houver.
+
+Fluxo de chamadas:
+
+- Chamada por: run\_server \(cmd/ramdb/main.go\)
+- Chama: \(\*AOF\).worker \(como goroutine\)
 
 <a name="AOF.Append"></a>
-### func \(\*AOF\) [Append](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L58>)
+### func \(\*AOF\) [Append](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L95>)
 
 ```go
 func (a *AOF) Append(cmd []byte)
 ```
 
+Append enfileira um comando para gravação no log, acrescentando '\\n' ao final.
 
+O comando é copiado antes de ir para o canal, então quem chama pode reutilizar o slice. Se o canal \(1024 posições\) estiver cheio, Append bloqueia até o worker liberar espaço.
+
+Parâmetros:
+
+- cmd: corpo do comando, como recebido pelo servidor \(ex: "SET chave valor"\).
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*CommandHandler\).Handle \(handler/handler.go\)
 
 <a name="AOF.Close"></a>
-### func \(\*AOF\) [Close](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L67>)
+### func \(\*AOF\) [Close](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L109>)
 
 ```go
 func (a *AOF) Close()
 ```
 
+Close fecha o canal, espera o worker gravar os comandos pendentes e fazer o último Sync, e então fecha o arquivo. Não chame Append depois de Close.
 
+Fluxo de chamadas:
+
+- Chamada por: run\_server \(cmd/ramdb/main.go\), via defer
 
 <a name="AOF.ReadFile"></a>
-### func \(\*AOF\) [ReadFile](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L73>)
+### func \(\*AOF\) [ReadFile](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L126>)
 
 ```go
 func (a *AOF) ReadFile() *os.File
 ```
 
+ReadFile volta a posição de leitura do arquivo para o início e devolve o \*os.File para que o conteúdo do log possa ser lido.
 
+As escritas continuam indo para o fim do arquivo \(modo append\). A leitura não é sincronizada com o worker, então comandos ainda na fila podem não aparecer.
+
+Retorno:
+
+- \*os.File: o arquivo do log, posicionado no byte 0.
+
+Fluxo de chamadas:
+
+- Chamada por: testes \(aof\_test.go\); o servidor ainda não relê o AOF ao iniciar.
 
 <a name="AOF.worker"></a>
-### func \(\*AOF\) [worker](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L33>)
+### func \(\*AOF\) [worker](<https://github.com/rmxvrelease/ramdb/blob/master/aof/aof.go#L59>)
 
 ```go
 func (a *AOF) worker()
 ```
 
+worker é a goroutine que consome o canal de comandos e os grava no arquivo.
 
+A cada segundo chama Sync para forçar os dados ao disco, limitando a perda em caso de queda a cerca de 1 segundo de escritas. Quando o canal é fechado por Close, faz um último Sync e termina.
+
+Fluxo de chamadas:
+
+- Iniciada por: NewAOF
 
 # client
 
@@ -82,84 +128,192 @@ import "ramdb/client"
 
 ## Index
 
+- [Constants](<#constants>)
 - [func bytes\_eq\(a \[\]byte, b \[\]byte\) bool](<#bytes_eq>)
 - [func expectOK\(response \[\]byte, err error\) error](<#expectOK>)
+- [func readFrame\(reader \*bufio.Reader\) \(uint32, \[\]byte, error\)](<#readFrame>)
 - [type Client](<#Client>)
   - [func New\(server\_address string\) Client](<#New>)
+  - [func \(client \*Client\) Close\(\) error](<#Client.Close>)
   - [func \(client \*Client\) Del\(key string\) error](<#Client.Del>)
   - [func \(client \*Client\) Get\(key string\) \(\[\]byte, error\)](<#Client.Get>)
   - [func \(client \*Client\) Put\(key string, val \[\]byte\) error](<#Client.Put>)
+  - [func \(client \*Client\) roundTrip\(request \[\]byte, request\_id uint32\) \(response \[\]byte, retryable bool, err error\)](<#Client.roundTrip>)
   - [func \(client \*Client\) send\(body \[\]byte\) \(\[\]byte, error\)](<#Client.send>)
 
 
+## Constants
+
+<a name="maxResponseSize"></a>Tamanho máximo aceito para o corpo de uma resposta, para não alocar um buffer gigante se a header vier corrompida.
+
+```go
+const maxResponseSize = 16 << 20
+```
+
 <a name="bytes_eq"></a>
-## func [bytes\\\_eq](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L85>)
+## func [bytes\_eq](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L212>)
 
 ```go
 func bytes_eq(a []byte, b []byte) bool
 ```
 
+bytes\_eq diz se dois slices têm o mesmo tamanho e os mesmos bytes \(equivalente a bytes.Equal\).
 
+Fluxo de chamadas:
+
+- Chamada por: \(\*Client\).roundTrip, readFrame, expectOK
 
 <a name="expectOK"></a>
-## func [expectOK](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L75>)
+## func [expectOK](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L197>)
 
 ```go
 func expectOK(response []byte, err error) error
 ```
 
+expectOK converte a resposta de SET e DEL em erro: qualquer resposta diferente de "OK" vira "Falha na requisição: \<resposta\>".
 
+Parâmetros:
+
+- response: corpo da resposta.
+- err: erro devolvido por send, repassado se não for nil.
+
+Retorno:
+
+- error: nil se a resposta for exatamente "OK".
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*Client\).Put, \(\*Client\).Del
+
+<a name="readFrame"></a>
+## func [readFrame](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L165>)
+
+```go
+func readFrame(reader *bufio.Reader) (uint32, []byte, error)
+```
+
+readFrame lê uma resposta no mesmo formato das requisições: padding \[0x1 x4\] \+ tamanho do corpo \(uint32 LE\) \+ id \(uint32 LE\) \+ corpo.
 
 <a name="Client"></a>
-## type [Client](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L11-L14>)
+## type [Client](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L18-L23>)
 
-
+Client mantém uma única conexão aberta com o servidor e a reutiliza entre requests. Não é seguro para uso concorrente: use um Client por goroutine.
 
 ```go
 type Client struct {
-    id_counter    uint
+    id_counter    uint32
     serverAddress string
+    conn          net.Conn
+    reader        *bufio.Reader
 }
 ```
 
 <a name="New"></a>
-### func [New](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L16>)
+### func [New](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L36>)
 
 ```go
 func New(server_address string) Client
 ```
 
+New cria um Client para o endereço informado. A conexão só é aberta na primeira requisição.
 
+Parâmetros:
+
+- server\_address: endereço TCP do servidor \(ex: ":8000"\).
+
+Retorno:
+
+- Client: cliente pronto para uso.
+
+Fluxo de chamadas:
+
+- Chamada por: main \(cmd/ramdb\-cli\), worker \(cmd/ramdb\-spam\)
+
+<a name="Client.Close"></a>
+### func \(\*Client\) [Close](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L89>)
+
+```go
+func (client *Client) Close() error
+```
+
+Close fecha a conexão com o servidor, se houver uma aberta. O Client pode continuar sendo usado: o próximo request abre uma conexão nova.
 
 <a name="Client.Del"></a>
-### func \(\*Client\) [Del](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L26>)
+### func \(\*Client\) [Del](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L67>)
 
 ```go
 func (client *Client) Del(key string) error
 ```
 
+Del remove uma chave. O servidor responde OK mesmo se a chave não existir.
 
+Parâmetros:
+
+- key: chave a remover.
+
+Retorno:
+
+- error: nil se o servidor respondeu OK.
+
+Fluxo de chamadas:
+
+- Chama: \(\*Client\).send, expectOK
 
 <a name="Client.Get"></a>
-### func \(\*Client\) [Get](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L22>)
+### func \(\*Client\) [Get](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L53>)
 
 ```go
 func (client *Client) Get(key string) ([]byte, error)
 ```
 
+Get busca o valor de uma chave.
 
+Parâmetros:
+
+- key: chave buscada.
+
+Retorno:
+
+- \[\]byte: valor armazenado.
+- error: erro de rede ou "Falha na requisição: ..." se o servidor respondeu com erro \(ex: chave inexistente\).
+
+Fluxo de chamadas:
+
+- Chama: \(\*Client\).send
 
 <a name="Client.Put"></a>
-### func \(\*Client\) [Put](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L30>)
+### func \(\*Client\) [Put](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L82>)
 
 ```go
 func (client *Client) Put(key string, val []byte) error
 ```
 
+Put grava o valor de uma chave \(comando SET\).
 
+Parâmetros:
+
+- key: chave a gravar; não pode conter espaços, pois o servidor separa os argumentos por espaço.
+- val: valor a gravar; pode conter espaços.
+
+Retorno:
+
+- error: nil se o servidor respondeu OK.
+
+Fluxo de chamadas:
+
+- Chama: \(\*Client\).send, expectOK
+
+<a name="Client.roundTrip"></a>
+### func \(\*Client\) [roundTrip](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L132>)
+
+```go
+func (client *Client) roundTrip(request []byte, request_id uint32) (response []byte, retryable bool, err error)
+```
+
+roundTrip envia um request e lê a resposta correspondente, abrindo a conexão se necessário. Em qualquer erro a conexão é descartada. retryable indica falha de rede, que vale a pena tentar de novo numa conexão nova.
 
 <a name="Client.send"></a>
-### func \(\*Client\) [send](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L37>)
+### func \(\*Client\) [send](<https://github.com/rmxvrelease/ramdb/blob/master/client/client.go#L101>)
 
 ```go
 func (client *Client) send(body []byte) ([]byte, error)
@@ -176,46 +330,90 @@ import "ramdb/cmd/ramdb"
 ## Index
 
 - [func main\(\)](<#main>)
-- [func run\_server\(addr string, benchmark\_output string\)](<#run_server>)
-- [type CustomResponse](<#CustomResponse>)
-  - [func \(CustomResponse\) Fail\(\) error](<#CustomResponse.Fail>)
+- [func newEngine\(name string\) \(db.DBEngine, func\(\), error\)](<#newEngine>)
+- [func run\_server\(addr string, benchmark\_output string, engine string, workers int\)](<#run_server>)
 
 
 <a name="main"></a>
-## func [main](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb/main.go#L51>)
+## func [main](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb/main.go#L87>)
 
 ```go
 func main()
 ```
 
+main lê e valida as flags \(\-addr, \-port, \-engine, \-benchmark\-output e \-workers\) e inicia o servidor. Se \-port for informada, ela substitui \-addr.
 
+Fluxo de chamadas:
+
+- Chama: run\_server
+
+<a name="newEngine"></a>
+## func [newEngine](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb/main.go#L16>)
+
+```go
+func newEngine(name string) (db.DBEngine, func(), error)
+```
+
+newEngine cria o motor de armazenamento escolhido pela flag \-engine.
 
 <a name="run_server"></a>
-## func [run\\\_server](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb/main.go#L21>)
+## func [run\_server](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb/main.go#L46>)
 
 ```go
-func run_server(addr string, benchmark_output string)
+func run_server(addr string, benchmark_output string, engine string, workers int)
 ```
 
+run\_server monta e inicia o servidor: cria o motor de armazenamento, o AOF, o handler de comandos e o serviço de métricas, e então chama StartServing, que só retorna em caso de erro.
 
+Parâmetros:
 
-<a name="CustomResponse"></a>
-## type [CustomResponse](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb/main.go#L15>)
+- addr: endereço TCP em que o servidor escuta.
+- benchmark\_output: arquivo onde as métricas são gravadas.
+- engine: nome do motor \(lsm, pure ou sqlite\).
+- workers: número de goroutines que atendem conexões.
 
+Fluxo de chamadas:
 
+- Chamada por: main
+- Chama: newEngine, aof.NewAOF, handler.New, benchmarks.NewBenchmarkService, \(\*BenchmarkService\).Run, \(\*Server\).StartServing
+
+# ramdb\-cli
 
 ```go
-type CustomResponse struct{}
+import "ramdb/cmd/ramdb-cli"
 ```
 
-<a name="CustomResponse.Fail"></a>
-### func \(CustomResponse\) [Fail](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb/main.go#L17>)
+ramdb\-cli é um shell interativo para mandar comandos individuais ao servidor. Cada resposta mostra o tempo de ida e volta do request.
+
+Uso: go run ./cmd/ramdb\-cli \[\-addr :8000\]
+
+## Index
+
+- [Constants](<#constants>)
+- [func main\(\)](<#main>)
+
+
+## Constants
+
+<a name="help"></a>help é o texto mostrado pelo comando help do cliente interativo.
 
 ```go
-func (CustomResponse) Fail() error
+const help = `comandos:
+  SET <chave> <valor>   grava o valor (pode conter espaços)
+  GET <chave>           lê o valor
+  DEL <chave>           apaga a chave
+  help                  mostra esta ajuda
+  exit                  sai (Ctrl+D também)`
 ```
 
+<a name="main"></a>
+## func [main](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-cli/main.go#L28>)
 
+```go
+func main()
+```
+
+main abre o cliente interativo: lê comandos da entrada padrão \(SET, GET, DEL, help, exit\), envia cada um ao servidor por um client.Client e imprime a resposta junto com o tempo de ida e volta. Termina com exit, quit ou Ctrl\+D.
 
 # ramdb\-spam
 
@@ -243,49 +441,69 @@ Uso: go run ./cmd/ramdb\-spam \[\-addr :8000\] \[\-c 10\] \[\-d 10s\] \[\-rate 0
 - [type totals](<#totals>)
   - [func \(self totals\) String\(\) string](<#totals.String>)
   - [func \(self \*totals\) add\(other totals\)](<#totals.add>)
+  - [func \(self totals\) answered\(\) int64](<#totals.answered>)
   - [func \(self totals\) sent\(\) int64](<#totals.sent>)
 
 
 <a name="durationLabel"></a>
-## func [durationLabel](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L215>)
+## func [durationLabel](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L259>)
 
 ```go
 func durationLabel(d time.Duration) string
 ```
 
-
+durationLabel descreve o valor de \-d para o cabeçalho \("até Ctrl\+C" ou a duração\).
 
 <a name="main"></a>
-## func [main](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L80>)
+## func [main](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L101>)
 
 ```go
 func main()
 ```
 
+main lê as flags, inicia os workers \(e, com \-rate, o distribuidor de permissões\) e imprime os números de cada segundo até o fim da duração ou Ctrl\+C. No final, imprime o total e as taxas médias.
 
+Fluxo de chamadas:
+
+- Chama: worker \(como goroutines\), \(\*counters\).swap, \(\*totals\).add, rateLabel, durationLabel
 
 <a name="rateLabel"></a>
-## func [rateLabel](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L208>)
+## func [rateLabel](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L251>)
 
 ```go
 func rateLabel(rate int) string
 ```
 
-
+rateLabel descreve o valor de \-rate para o cabeçalho \("sem limite" ou "N/s"\).
 
 <a name="worker"></a>
-## func [worker](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L160>)
+## func [worker](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L199>)
 
 ```go
 func worker(ctx context.Context, cfg config, id uint64, permits chan struct{}, stats *counters)
 ```
 
+worker envia requests em sequência até o contexto ser cancelado. Cada request usa uma chave aleatória entre key\-0 e key\-\(keys\-1\) e um comando sorteado pelos pesos de SET, GET e DEL.
 
+O resultado é classificado pela mensagem de erro do client: sucesso, erro da aplicação \(o servidor respondeu com erro\), servidor cheio ou erro de rede.
+
+Parâmetros:
+
+- ctx: contexto cancelado ao fim do teste.
+- cfg: endereço, número de chaves, tamanho dos valores e pesos dos comandos.
+- id: número do worker, usado como semente do gerador aleatório.
+- permits: com \-rate, cada request espera uma permissão deste canal; nil sem limite.
+- stats: contadores compartilhados.
+
+Fluxo de chamadas:
+
+- Chamada por: main \(como goroutine\)
+- Chama: client.New, \(\*Client\).Put, \(\*Client\).Get, \(\*Client\).Del
 
 <a name="config"></a>
-## type [config](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L71-L78>)
+## type [config](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L86-L93>)
 
-
+config guarda as opções da linha de comando que os workers usam.
 
 ```go
 type config struct {
@@ -314,18 +532,18 @@ type counters struct {
 ```
 
 <a name="counters.swap"></a>
-### func \(\*counters\) [swap](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L40>)
+### func \(\*counters\) [swap](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L44>)
 
 ```go
 func (self *counters) swap() totals
 ```
 
-
+swap lê e zera todos os contadores, devolvendo o que foi contado desde a última chamada.
 
 <a name="totals"></a>
-## type [totals](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L36-L38>)
+## type [totals](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L38-L40>)
 
-
+totals é uma cópia dos contadores sem atomics, usada para imprimir e acumular os números de um intervalo.
 
 ```go
 type totals struct {
@@ -334,31 +552,40 @@ type totals struct {
 ```
 
 <a name="totals.String"></a>
-### func \(totals\) [String](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L62>)
+### func \(totals\) [String](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L76>)
 
 ```go
 func (self totals) String() string
 ```
 
-
+String formata os totais em uma linha, com a latência média calculada só sobre os requests respondidos.
 
 <a name="totals.add"></a>
-### func \(\*totals\) [add](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L50>)
+### func \(\*totals\) [add](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L55>)
 
 ```go
 func (self *totals) add(other totals)
 ```
 
+add soma os números de other aos de self.
 
+<a name="totals.answered"></a>
+### func \(totals\) [answered](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L70>)
+
+```go
+func (self totals) answered() int64
+```
+
+answered conta só os requests que o servidor de fato processou e respondeu. "erro app" entra: é uma resposta válida \(ex: GET de chave inexistente\).
 
 <a name="totals.sent"></a>
-### func \(totals\) [sent](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L58>)
+### func \(totals\) [sent](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-spam/main.go#L64>)
 
 ```go
 func (self totals) sent() int64
 ```
 
-
+sent conta todos os requests enviados, com ou sem resposta.
 
 # ramdb\-top
 
@@ -398,14 +625,14 @@ const (
 )
 ```
 
-<a name="table_rows"></a>
+<a name="table_rows"></a>table\_rows é quantos segundos, do mais recente para trás, aparecem na tabela.
 
 ```go
 const table_rows = 15
 ```
 
 <a name="draw"></a>
-## func [draw](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L234>)
+## func [draw](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L256>)
 
 ```go
 func draw(frame string)
@@ -414,7 +641,7 @@ func draw(frame string)
 draw sobrescreve o frame anterior em vez de apagar a tela inteira: volta o cursor ao topo, limpa o resto de cada linha escrita e depois tudo o que sobrou abaixo do frame novo. Tudo vai numa única escrita, sem piscar.
 
 <a name="fatalf"></a>
-## func [fatalf](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L44>)
+## func [fatalf](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L47>)
 
 ```go
 func fatalf(format string, args ...any)
@@ -423,16 +650,20 @@ func fatalf(format string, args ...any)
 fatalf restaura o terminal antes de sair, senão ele fica na tela alternativa e sem cursor.
 
 <a name="main"></a>
-## func [main](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L49>)
+## func [main](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L58>)
 
 ```go
 func main()
 ```
 
+main lê as flags, entra na tela alternativa do terminal e acompanha o log de métricas, redesenhando a tela conforme chegam linhas novas. Ctrl\+C ou SIGTERM restauram o terminal antes de sair.
 
+Fluxo de chamadas:
+
+- Chama: openWhenExists, parseLine, render
 
 <a name="openWhenExists"></a>
-## func [openWhenExists](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L127>)
+## func [openWhenExists](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L136>)
 
 ```go
 func openWhenExists(path string) (*os.File, bool)
@@ -441,7 +672,7 @@ func openWhenExists(path string) (*os.File, bool)
 openWhenExists espera o arquivo existir. O bool indica se foi preciso esperar.
 
 <a name="parseLine"></a>
-## func [parseLine](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L151>)
+## func [parseLine](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L160>)
 
 ```go
 func parseLine(line string, stats map[int64]*secondStats) (int64, bool)
@@ -457,25 +688,37 @@ DROPPED | <segundo> | <reports descartados>
 e devolve o segundo da linha. Outras linhas \(REQ, lixo\) são ignoradas.
 
 <a name="render"></a>
-## func [render](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L185>)
+## func [render](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L207>)
 
 ```go
 func render(path string, stats map[int64]*secondStats, last_sec int64, window int)
 ```
 
+render monta o frame com o resumo da janela \(req/s médio, latência média, pior segundo e descartes\), os sparklines de req/s e latência e a tabela dos últimos segundos, e o desenha com draw.
 
+Parâmetros:
+
+- path: caminho do log, mostrado no título.
+- stats: métricas por segundo \(timestamp Unix\).
+- last\_sec: segundo mais recente com dados; 0 se ainda não houver nenhum.
+- window: quantos segundos considerar.
+
+Fluxo de chamadas:
+
+- Chamada por: main
+- Chama: safeDiv, sparkline, draw
 
 <a name="safeDiv"></a>
-## func [safeDiv](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L238>)
+## func [safeDiv](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L261>)
 
 ```go
 func safeDiv(a, b int64) int64
 ```
 
-
+safeDiv divide a por b, devolvendo 0 quando b é 0.
 
 <a name="sparkline"></a>
-## func [sparkline](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L247>)
+## func [sparkline](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L270>)
 
 ```go
 func sparkline(values []int64) string
@@ -484,9 +727,9 @@ func sparkline(values []int64) string
 sparkline desenha um caractere por valor, com altura proporcional ao maior valor da série. Zero vira espaço, para segundos sem dados ficarem visíveis.
 
 <a name="secondStats"></a>
-## type [secondStats](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L24-L28>)
+## type [secondStats](<https://github.com/rmxvrelease/ramdb/blob/master/cmd/ramdb-top/main.go#L26-L30>)
 
-
+secondStats guarda as métricas de um segundo lidas do log: requisições atendidas, latência média em µs e relatórios descartados.
 
 ```go
 type secondStats struct {
@@ -509,7 +752,7 @@ import "ramdb/constants"
 
 ## Variables
 
-<a name="SOH"></a>
+<a name="SOH"></a>SOH \(Start of Header, 0x01\) é o byte de padding do protocolo: toda mensagem começa com quatro SOH seguidos.
 
 ```go
 var SOH byte = 0x01
@@ -533,7 +776,10 @@ import "ramdb/db"
 - [func bloomHashes\(key \[\]byte\) \(h1, h2 uint64\)](<#bloomHashes>)
 - [func cloneBytes\(b \[\]byte\) \[\]byte](<#cloneBytes>)
 - [func forEachPair\(data \[\]byte, visit func\(key, value \[\]byte, isTombstone bool\) bool\) error](<#forEachPair>)
-- [func readSSTable\(filepath string\) \(\[\]byte, error\)](<#readSSTable>)
+- [func parseSSTableTimestamp\(path string\) \(int64, error\)](<#parseSSTableTimestamp>)
+- [func readAtFull\(f \*os.File, buf \[\]byte, offset int64\) error](<#readAtFull>)
+- [func readFooter\(f \*os.File\) \(indexOffset int64, fileSize int64, err error\)](<#readFooter>)
+- [func readSSTableDataSection\(filepath string\) \(\[\]byte, error\)](<#readSSTableDataSection>)
 - [type BloomFilter](<#BloomFilter>)
   - [func NewBloomFilter\(expectedKeys int, falsePositiveRate float64\) \*BloomFilter](<#NewBloomFilter>)
   - [func newFilterFromKeys\(keys \[\]\[\]byte\) \*BloomFilter](<#newFilterFromKeys>)
@@ -565,6 +811,7 @@ import "ramdb/db"
   - [func \(e \*InMemEngine\) Put\(key \[\]byte, value \[\]byte\) error](<#InMemEngine.Put>)
   - [func \(e \*InMemEngine\) compactionWorker\(\)](<#InMemEngine.compactionWorker>)
   - [func \(e \*InMemEngine\) flushWorker\(\)](<#InMemEngine.flushWorker>)
+  - [func \(e \*InMemEngine\) maybeRotateMemTable\(fullTree \*RBTree\)](<#InMemEngine.maybeRotateMemTable>)
 - [type KVPair](<#KVPair>)
   - [func ReadAllFromSSTable\(filepath string\) \(\[\]KVPair, error\)](<#ReadAllFromSSTable>)
 - [type Node](<#Node>)
@@ -577,6 +824,7 @@ import "ramdb/db"
   - [func NewRBTree\(\) \*RBTree](<#NewRBTree>)
   - [func \(t \*RBTree\) Get\(key \[\]byte\) \(\[\]byte, error\)](<#RBTree.Get>)
   - [func \(t \*RBTree\) GetAllInOrder\(\) \[\]KVPair](<#RBTree.GetAllInOrder>)
+  - [func \(t \*RBTree\) Len\(\) int](<#RBTree.Len>)
   - [func \(t \*RBTree\) Put\(key \[\]byte, value \[\]byte\) error](<#RBTree.Put>)
   - [func \(t \*RBTree\) PutTombstone\(key \[\]byte\) error](<#RBTree.PutTombstone>)
   - [func \(t \*RBTree\) inOrderTraversal\(node \*Node, result \*\[\]KVPair\)](<#RBTree.inOrderTraversal>)
@@ -594,7 +842,13 @@ import "ramdb/db"
 - [type hamtPair](<#hamtPair>)
 - [type hamtShard](<#hamtShard>)
 - [type ssTable](<#ssTable>)
-  - [func loadSSTables\(\) \[\]ssTable](<#loadSSTables>)
+  - [func loadSSTables\(\) \[\]\*ssTable](<#loadSSTables>)
+  - [func newSSTableEntry\(path string, filter \*BloomFilter\) \*ssTable](<#newSSTableEntry>)
+  - [func \(t \*ssTable\) acquire\(\)](<#ssTable.acquire>)
+  - [func \(t \*ssTable\) markDeletedAndRelease\(\)](<#ssTable.markDeletedAndRelease>)
+  - [func \(t \*ssTable\) release\(\)](<#ssTable.release>)
+- [type sstableIndexEntry](<#sstableIndexEntry>)
+  - [func readIndex\(f \*os.File, indexOffset, fileSize int64\) \(\[\]sstableIndexEntry, error\)](<#readIndex>)
 
 
 ## Constants
@@ -603,46 +857,62 @@ import "ramdb/db"
 
 ```go
 const (
+    // hamtBitsPerLevel é quantos bits do hash cada nível consome (5 bits, 32 filhos).
+    // hamtLevelMask isola esses bits e hamtShards é o número de shards da raiz.
     hamtBitsPerLevel = 5
     hamtLevelMask    = 1<<hamtBitsPerLevel - 1
     hamtShards       = 1 << hamtBitsPerLevel
 )
 ```
 
-<a name="BloomFalsePositiveRate"></a>BloomFalsePositiveRate é a chance de o filtro dizer "talvez" para uma chave que não está no arquivo. 1% custa \~9,6 bits por chave \(\~4,9 KB para 4096 chaves\).
-
-```go
-const BloomFalsePositiveRate = 0.01
-```
-
 <a name="MemTableLimit"></a>
 
 ```go
-const MemTableLimit = 4096
+const (
+    // MemTableLimit é o número de entradas a partir do qual a MemTable ativa vira
+    // imutável e é enviada para o disco. maxImmutableTables é quantas MemTables
+    // imutáveis podem esperar o flush ao mesmo tempo antes de as escritas pararem.
+    MemTableLimit      = 16384
+    maxImmutableTables = 4
+
+    // BloomFalsePositiveRate é a chance de o filtro dizer "talvez" para uma chave que
+    // não está no arquivo. 1% custa ~9,6 bits por chave (~19,6 KB para 16384 chaves).
+    BloomFalsePositiveRate = 0.01
+)
+```
+
+<a name="sstableMagic"></a>
+
+```go
+const (
+    sstableMagic         uint32 = 0x52414D44 // "RAMD"
+    sstableFooterSize           = 12         // int64 indexOffset + uint32 magic
+    sstableIndexInterval        = 32         // 1 entrada de índice a cada 32 registros
+)
 ```
 
 ## Variables
 
-<a name="ErrKeyNotFound"></a>
+<a name="ErrKeyNotFound"></a>ErrKeyNotFound é devolvido por todos os motores quando a chave não existe ou foi removida.
 
 ```go
 var ErrKeyNotFound = errors.New("chave não encontrada")
 ```
 
-<a name="devEncryptionKey"></a>
+<a name="devEncryptionKey"></a>devEncryptionKey é a chave AES\-256 \(32 bytes\) fixa no código, só para desenvolvimento. Não use para proteger dados reais.
 
 ```go
 var devEncryptionKey = []byte("ramdb-super-secret-key-32-bytes!")
 ```
 
-<a name="errTombstone"></a>
+<a name="errTombstone"></a>errTombstone é usado internamente pelas camadas da LSM \(RBTree e SSTable\) para avisar que a chave foi removida e que a busca não deve continuar nas camadas mais antigas. InMemEngine.Get o converte em ErrKeyNotFound.
 
 ```go
 var errTombstone = errors.New("internal: tombstone")
 ```
 
 <a name="Decrypt"></a>
-## func [Decrypt](<https://github.com/rmxvrelease/ramdb/blob/master/db/crypto.go#L34>)
+## func [Decrypt](<https://github.com/rmxvrelease/ramdb/blob/master/db/crypto.go#L50>)
 
 ```go
 func Decrypt(ciphertext []byte) ([]byte, error)
@@ -651,81 +921,221 @@ func Decrypt(ciphertext []byte) ([]byte, error)
 Decrypt abre o payload encriptado usando AES\-GCM\-256 \(Exige APENAS o ciphertext\)
 
 <a name="Encrypt"></a>
-## func [Encrypt](<https://github.com/rmxvrelease/ramdb/blob/master/db/crypto.go#L13>)
+## func [Encrypt](<https://github.com/rmxvrelease/ramdb/blob/master/db/crypto.go#L29>)
 
 ```go
 func Encrypt(payload []byte) ([]byte, error)
 ```
 
+Encrypt encripta o payload com AES\-GCM\-256 usando devEncryptionKey.
 
+Um nonce aleatório é gerado a cada chamada e colocado no início do resultado, para que Decrypt precise apenas do ciphertext.
+
+Parâmetros:
+
+- payload: dados em claro.
+
+Retorno:
+
+- \[\]byte: nonce seguido do ciphertext autenticado.
+- error: erro de inicialização da cifra ou de leitura de bytes aleatórios.
+
+Fluxo de chamadas:
+
+- Chamada por: testes \(crypto\_test.go\); nenhum motor usa encriptação hoje.
 
 <a name="FindInSSTable"></a>
-## func [FindInSSTable](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L48>)
+## func [FindInSSTable](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L118>)
 
 ```go
 func FindInSSTable(searchKey []byte, filepath string) ([]byte, error)
 ```
 
+FindInSSTable busca uma chave no arquivo sem lê\-lo inteiro: lê o rodapé e o índice, escolhe por busca binária o único bloco que pode conter a chave e percorre só esse bloco.
 
+Parâmetros:
+
+- searchKey: chave buscada.
+- filepath: caminho do arquivo SSTable.
+
+Retorno:
+
+- \[\]byte: valor encontrado.
+- error: ErrKeyNotFound se a chave não estiver no arquivo; errTombstone se ela estiver marcada como removida; ou erro de leitura.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).Get \(in\_memory\_db.go\)
+- Chama: readFooter, readIndex, readAtFull, forEachPair
 
 <a name="ReadSSTableKeys"></a>
-## func [ReadSSTableKeys](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L78>)
+## func [ReadSSTableKeys](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L194>)
 
 ```go
 func ReadSSTableKeys(filepath string) ([][]byte, error)
 ```
 
+ReadSSTableKeys devolve todas as chaves do arquivo, incluindo as de tombstones.
 
+Parâmetros:
+
+- filepath: caminho do arquivo SSTable.
+
+Retorno:
+
+- \[\]\[\]byte: chaves na ordem do arquivo.
+- error: erro de leitura ou de formato.
+
+Fluxo de chamadas:
+
+- Chamada por: loadSSTables \(in\_memory\_db.go\), para reconstruir os Bloom filters
+- Chama: readSSTableDataSection, forEachPair
 
 <a name="WriteSSTable"></a>
-## func [WriteSSTable](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L11>)
+## func [WriteSSTable](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L45>)
 
 ```go
 func WriteSSTable(data []KVPair, filepath string) error
 ```
 
+WriteSSTable grava os pares em um arquivo SSTable novo.
 
+O arquivo tem três partes:
+
+- registros: \[tombstone: 1 byte\]\[tamChave: u32\]\[chave\]\[tamValor: u32\]\[valor\], na ordem recebida;
+- índice: \[qtd: u32\] e uma entrada \[tamChave: u32\]\[chave\]\[offset: i64\] a cada sstableIndexInterval registros;
+- rodapé: \[offset do índice: i64\]\[magic "RAMD": u32\].
+
+Todos os inteiros são little endian. O arquivo é montado em memória e gravado de uma vez.
+
+Parâmetros:
+
+- data: pares em ordem crescente de chave; a busca no índice depende dessa ordem.
+- filepath: caminho do arquivo a criar.
+
+Retorno:
+
+- error: erro de gravação, se houver.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).flushWorker, \(\*InMemEngine\).compactionWorker \(in\_memory\_db.go\)
 
 <a name="bloomHashes"></a>
-## func [bloomHashes](<https://github.com/rmxvrelease/ramdb/blob/master/db/bloom.go#L50>)
+## func [bloomHashes](<https://github.com/rmxvrelease/ramdb/blob/master/db/bloom.go#L110>)
 
 ```go
 func bloomHashes(key []byte) (h1, h2 uint64)
 ```
 
+bloomHashes gera dois valores de hash independentes de 32 bits \(h1 e h2\) a partir de um único hash FNV\-1a de 64 bits da chave, usados na técnica de double hashing.
 
+Parâmetros:
+
+- key: slice de bytes da chave a ser hasheada.
+
+Retorno:
+
+- h1: 32 bits menos significativos do hash FNV\-1a.
+- h2: 32 bits mais significativos do hash FNV\-1a.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*BloomFilter\).Add, \(\*BloomFilter\).MightContain \(bloom.go\)
+- Chama: fnv.New64a
 
 <a name="cloneBytes"></a>
-## func [cloneBytes](<https://github.com/rmxvrelease/ramdb/blob/master/db/pure_memory_db.go#L40>)
+## func [cloneBytes](<https://github.com/rmxvrelease/ramdb/blob/master/db/pure_memory_db.go#L42>)
 
 ```go
 func cloneBytes(b []byte) []byte
 ```
 
-
+cloneBytes devolve uma cópia independente do slice, para que o motor não compartilhe memória com quem chama.
 
 <a name="forEachPair"></a>
-## func [forEachPair](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L108>)
+## func [forEachPair](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L363>)
 
 ```go
 func forEachPair(data []byte, visit func(key, value []byte, isTombstone bool) bool) error
 ```
 
-forEachPair percorre o formato binário \[tamChave\]\[chave\]\[tamValor\]\[valor\]... chamando visit para cada par. Se visit devolver false, a varredura para ali. forEachPair percorre o formato binário \[Tombstone\]\[tamChave\]\[chave\]\[tamValor\]\[valor\]...
+forEachPair percorre o formato binário \[Tombstone\]\[tamChave\]\[chave\]\[tamValor\]\[valor\]... chamando visit para cada par. Se visit devolver false, a varredura para ali.
 
-<a name="readSSTable"></a>
-## func [readSSTable](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L92>)
+<a name="parseSSTableTimestamp"></a>
+## func [parseSSTableTimestamp](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L174>)
 
 ```go
-func readSSTable(filepath string) ([]byte, error)
+func parseSSTableTimestamp(path string) (int64, error)
 ```
 
+parseSSTableTimestamp extrai o timestamp em nanossegundos do nome de um arquivo sstable\_\<timestamp\>.data.
 
+Parâmetros:
+
+- path: caminho do arquivo.
+
+Retorno:
+
+- int64: o timestamp.
+- error: erro se o nome não seguir o padrão.
+
+Fluxo de chamadas:
+
+- Chamada por: loadSSTables, \(\*InMemEngine\).compactionWorker
+
+<a name="readAtFull"></a>
+## func [readAtFull](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L353>)
+
+```go
+func readAtFull(f *os.File, buf []byte, offset int64) error
+```
+
+readAtFull lê exatamente len\(buf\) bytes a partir de offset. Um io.EOF junto com o buffer completo não é tratado como erro.
+
+Fluxo de chamadas:
+
+- Chamada por: FindInSSTable, readSSTableDataSection, readFooter, readIndex
+
+<a name="readFooter"></a>
+## func [readFooter](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L285>)
+
+```go
+func readFooter(f *os.File) (indexOffset int64, fileSize int64, err error)
+```
+
+readFooter lê e valida o rodapé de 12 bytes no fim do arquivo.
+
+Retorno:
+
+- indexOffset: posição em que o índice começa \(e os registros terminam\).
+- fileSize: tamanho total do arquivo.
+- err: erro se o arquivo for menor que o rodapé, se o magic não for "RAMD" ou se o offset estiver fora do arquivo.
+
+Fluxo de chamadas:
+
+- Chamada por: FindInSSTable, readSSTableDataSection
+
+<a name="readSSTableDataSection"></a>
+## func [readSSTableDataSection](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L254>)
+
+```go
+func readSSTableDataSection(filepath string) ([]byte, error)
+```
+
+readSSTableDataSection lê a parte de registros do arquivo, do início até o índice. Devolve nil para um arquivo sem registros.
+
+Fluxo de chamadas:
+
+- Chamada por: ReadSSTableKeys, ReadAllFromSSTable
+- Chama: readFooter, readAtFull
 
 <a name="BloomFilter"></a>
-## type [BloomFilter](<https://github.com/rmxvrelease/ramdb/blob/master/db/bloom.go#L8-L12>)
+## type [BloomFilter](<https://github.com/rmxvrelease/ramdb/blob/master/db/bloom.go#L14-L18>)
 
+BloomFilter implementa um filtro probabilístico em memória utilizado para descartar rapidamente arquivos SSTable que certamente não contêm uma chave buscada, evitando leituras desnecessárias em disco.
 
+O filtro nunca produz falsos negativos, mas pode produzir falsos positivos conforme a taxa configurada em NewBloomFilter.
 
 ```go
 type BloomFilter struct {
@@ -736,45 +1146,99 @@ type BloomFilter struct {
 ```
 
 <a name="NewBloomFilter"></a>
-### func [NewBloomFilter](<https://github.com/rmxvrelease/ramdb/blob/master/db/bloom.go#L14>)
+### func [NewBloomFilter](<https://github.com/rmxvrelease/ramdb/blob/master/db/bloom.go#L35>)
 
 ```go
 func NewBloomFilter(expectedKeys int, falsePositiveRate float64) *BloomFilter
 ```
 
+NewBloomFilter calcula o tamanho ótimo do vetor de bits e a quantidade de funções de hash para comportar a quantidade esperada de chaves dentro da taxa de falsos positivos.
 
+O número de bits é arredondado para cima até o próximo múltiplo de 64 \(palavras uint64\), garantindo no mínimo 1 chave esperada e 1 função de hash.
+
+Parâmetros:
+
+- expectedKeys: estimativa de chaves que serão inseridas no filtro.
+- falsePositiveRate: probabilidade desejada de falsos positivos
+
+Retorno:
+
+- \*BloomFilter: instância pronta para receber chaves via Add.
+
+Fluxo de chamadas:
+
+- Chamada por: newFilterFromKeys, \(\*InMemEngine\).flushWorker, \(\*InMemEngine\).compactionWorker \(in\_memory\_db.go\)
 
 <a name="newFilterFromKeys"></a>
-### func [newFilterFromKeys](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L100>)
+### func [newFilterFromKeys](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L191>)
 
 ```go
 func newFilterFromKeys(keys [][]byte) *BloomFilter
 ```
 
+newFilterFromKeys cria um Bloom filter dimensionado para as chaves informadas e adiciona todas elas.
 
+Parâmetros:
+
+- keys: chaves do arquivo SSTable.
+
+Retorno:
+
+- \*BloomFilter: filtro com taxa de falsos positivos BloomFalsePositiveRate.
+
+Fluxo de chamadas:
+
+- Chamada por: loadSSTables
+- Chama: NewBloomFilter, \(\*BloomFilter\).Add \(bloom.go\)
 
 <a name="BloomFilter.Add"></a>
-### func \(\*BloomFilter\) [Add](<https://github.com/rmxvrelease/ramdb/blob/master/db/bloom.go#L28>)
+### func \(\*BloomFilter\) [Add](<https://github.com/rmxvrelease/ramdb/blob/master/db/bloom.go#L60>)
 
 ```go
 func (b *BloomFilter) Add(key []byte)
 ```
 
+Add registra uma chave no filtro ativando numHashes posições no vetor de bits.
 
+As posições são derivadas por double hashing \(h1 \+ i\*h2\) % numBits a partir de bloomHashes, reduzindo o custo computacional para um único cálculo FNV\-1a.
+
+Parâmetros:
+
+- key: identificador binário da chave a ser adicionada.
+
+Fluxo de chamadas:
+
+- Chamada por: newFilterFromKeys, \(\*InMemEngine\).flushWorker, \(\*InMemEngine\).compactionWorker \(in\_memory\_db.go\)
+- Chama: bloomHashes
 
 <a name="BloomFilter.MightContain"></a>
-### func \(\*BloomFilter\) [MightContain](<https://github.com/rmxvrelease/ramdb/blob/master/db/bloom.go#L36>)
+### func \(\*BloomFilter\) [MightContain](<https://github.com/rmxvrelease/ramdb/blob/master/db/bloom.go#L83>)
 
 ```go
 func (b *BloomFilter) MightContain(key []byte) bool
 ```
 
+MightContain verifica se a chave possivelmente está presente no conjunto representado pelo filtro.
 
+Caso o receptor seja nil \(por exemplo, se não foi possível reconstruir o filtro de uma SSTable na inicialização\), retorna true por segurança para forçar a consulta em disco.
+
+Parâmetros:
+
+- key: identificador binário da chave consultada.
+
+Retorno:
+
+- bool: false garante que a chave NÃO está na SSTable; true indica que ela PODE estar.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).Get \(in\_memory\_db.go\)
+- Chama: bloomHashes
 
 <a name="Color"></a>
-## type [Color](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L8>)
+## type [Color](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L11>)
 
-
+Color representa a cor de um nó na Árvore Rubro\-Negra \(Red ou Black\), usada para manter o balanceamento O\(log n\) após inserções.
 
 ```go
 type Color bool
@@ -784,20 +1248,58 @@ type Color bool
 
 ```go
 const (
-    Red   Color = true
+    // Red identifica um nó vermelho na Árvore Rubro-Negra.
+    Red Color = true
+    // Black identifica um nó preto na Árvore Rubro-Negra.
     Black Color = false
 )
 ```
 
 <a name="DBEngine"></a>
-## type [DBEngine](<https://github.com/rmxvrelease/ramdb/blob/master/db/db.go#L7-L11>)
+## type [DBEngine](<https://github.com/rmxvrelease/ramdb/blob/master/db/db.go#L17-L47>)
 
+DBEngine define o contrato comum para operações chave\-valor suportadas por todos os motores de armazenamento do RamDB.
 
+Implementações neste pacote:
+
+- \*InMemEngine \(in\_memory\_db.go\)
+- \*PureMemEngine \(pure\_memory\_db.go\)
+- \*InDiskEngine \(in\_disk\_db.go\)
+
+Fluxo de chamadas:
+
+- Utilizada por: pacotes externos \(camada de handler/server/cmd\) para abstrair o motor ativo.
 
 ```go
 type DBEngine interface {
+
+    // Delete remove a chave especificada do armazenamento.
+    //
+    // Parâmetros:
+    //   - key: identificador binário da chave a ser removida.
+    //
+    // Retorno:
+    //   - error: nil em caso de sucesso ou falha de I/O.
     Delete(key []byte) error
+
+    // Get recupera o valor associado à chave informada.
+    //
+    // Parâmetros:
+    //   - key: identificador binário da chave buscada.
+    //
+    // Retorno:
+    //   - []byte: valor associado à chave.
+    //   - error: ErrKeyNotFound se a chave não existir ou estiver marcada com Tombstone, ou erro de I/O.
     Get(key []byte) ([]byte, error)
+
+    // Put insere um novo par chave-valor ou sobrescreve o valor de uma chave existente.
+    //
+    // Parâmetros:
+    //   - key: identificador binário da chave.
+    //   - value: dados binários a serem armazenados.
+    //
+    // Retorno:
+    //   - error: nil em caso de sucesso ou falha durante a persistência.
     Put(key []byte, value []byte) error
 }
 ```
@@ -805,7 +1307,7 @@ type DBEngine interface {
 <a name="HAMT"></a>
 ## type [HAMT](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L21-L24>)
 
-HAMT \(Hash Array Mapped Trie\) é um mapa sem ordem de chaves. Cada nível usa 5 bits do hash da chave para escolher um de 32 filhos, então a profundidade fica em \~log32\(n\): 4 níveis para 1 milhão de chaves. Comparamos a chave inteira só uma vez, na folha.
+HAMT \(Hash Array Mapped Trie\) é um mapa sem ordem de chaves. Cada nível usa 5 bits do hash da chave para escolher um de 32 filhos, então a profundidade fica em ~log32\(n\): 4 níveis para 1 milhão de chaves. Comparamos a chave inteira só uma vez, na folha.
 
 A raiz é dividida em 32 shards pelos 5 primeiros bits do hash. Uma chave nunca muda de shard, e nenhuma operação \(divisão ou colapso de nós\) cruza a fronteira entre eles, então cada shard é uma sub\-árvore independente com o próprio RWMutex: escritas em shards diferentes rodam em paralelo, e uma escrita só bloqueia os Get do próprio shard.
 
@@ -817,7 +1319,7 @@ type HAMT struct {
 ```
 
 <a name="NewHAMT"></a>
-### func [NewHAMT](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L67>)
+### func [NewHAMT](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L72>)
 
 ```go
 func NewHAMT() *HAMT
@@ -826,7 +1328,7 @@ func NewHAMT() *HAMT
 NewHAMT cria um HAMT vazio. A semente do hash é aleatória por processo, para que ninguém consiga escolher chaves que caiam todas no mesmo caminho.
 
 <a name="HAMT.Delete"></a>
-### func \(\*HAMT\) [Delete](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L103>)
+### func \(\*HAMT\) [Delete](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L113>)
 
 ```go
 func (t *HAMT) Delete(key []byte) bool
@@ -835,16 +1337,16 @@ func (t *HAMT) Delete(key []byte) bool
 Delete remove a chave e devolve se ela existia.
 
 <a name="HAMT.Get"></a>
-### func \(\*HAMT\) [Get](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L94>)
+### func \(\*HAMT\) [Get](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L102>)
 
 ```go
 func (t *HAMT) Get(key []byte) ([]byte, error)
 ```
 
-
+Get devolve o valor da chave, ou ErrKeyNotFound se ela não existir. O slice devolvido é o mesmo guardado na árvore: quem precisar alterá\-lo deve copiar.
 
 <a name="HAMT.Len"></a>
-### func \(\*HAMT\) [Len](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L83>)
+### func \(\*HAMT\) [Len](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L89>)
 
 ```go
 func (t *HAMT) Len() int
@@ -853,52 +1355,52 @@ func (t *HAMT) Len() int
 Len devolve a quantidade de chaves guardadas. Os shards são lidos um por vez, então com escritas concorrentes o total é aproximado.
 
 <a name="HAMT.Put"></a>
-### func \(\*HAMT\) [Put](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L98>)
+### func \(\*HAMT\) [Put](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L108>)
 
 ```go
 func (t *HAMT) Put(key []byte, value []byte)
 ```
 
-
+Put grava o valor da chave, substituindo o anterior se ela já existir. Os slices são guardados sem cópia.
 
 <a name="HAMT.deleteHashed"></a>
-### func \(\*HAMT\) [deleteHashed](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L149>)
+### func \(\*HAMT\) [deleteHashed](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L166>)
 
 ```go
 func (t *HAMT) deleteHashed(h uint64, key []byte) bool
 ```
 
-
+deleteHashed remove a chave do shard sob lock exclusivo e devolve se ela existia, decrementando o tamanho do shard nesse caso.
 
 <a name="HAMT.getHashed"></a>
-### func \(\*HAMT\) [getHashed](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L110>)
+### func \(\*HAMT\) [getHashed](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L123>)
 
 ```go
 func (t *HAMT) getHashed(h uint64, key []byte) ([]byte, error)
 ```
 
-
+getHashed desce pelos nós do shard, consumindo hamtBitsPerLevel bits do hash por nível, até achar uma folha com o mesmo hash, e então compara as chaves. Usa o lock de leitura do shard.
 
 <a name="HAMT.hash"></a>
-### func \(\*HAMT\) [hash](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L71>)
+### func \(\*HAMT\) [hash](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L77>)
 
 ```go
 func (t *HAMT) hash(key []byte) uint64
 ```
 
-
+hash calcula o hash de 64 bits da chave com a semente deste HAMT.
 
 <a name="HAMT.putHashed"></a>
-### func \(\*HAMT\) [putHashed](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L139>)
+### func \(\*HAMT\) [putHashed](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L154>)
 
 ```go
 func (t *HAMT) putHashed(h uint64, key []byte, value []byte)
 ```
 
-
+putHashed insere ou atualiza a chave no shard sob lock exclusivo e incrementa o tamanho do shard quando a chave é nova.
 
 <a name="HAMT.shard"></a>
-### func \(\*HAMT\) [shard](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L77>)
+### func \(\*HAMT\) [shard](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L83>)
 
 ```go
 func (t *HAMT) shard(h uint64) *hamtShard
@@ -927,7 +1429,7 @@ func NewInDiskEngine(path string) (*InDiskEngine, error)
 NewInDiskEngine abre \(ou cria\) o banco SQLite no caminho indicado.
 
 <a name="InDiskEngine.Close"></a>
-### func \(\*InDiskEngine\) [Close](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_disk_db.go#L73>)
+### func \(\*InDiskEngine\) [Close](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_disk_db.go#L96>)
 
 ```go
 func (e *InDiskEngine) Close() error
@@ -936,7 +1438,7 @@ func (e *InDiskEngine) Close() error
 Close fecha a conexão com o arquivo do banco.
 
 <a name="InDiskEngine.Delete"></a>
-### func \(\*InDiskEngine\) [Delete](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_disk_db.go#L67>)
+### func \(\*InDiskEngine\) [Delete](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_disk_db.go#L90>)
 
 ```go
 func (e *InDiskEngine) Delete(key []byte) error
@@ -945,95 +1447,198 @@ func (e *InDiskEngine) Delete(key []byte) error
 Delete remove a chave. Assim como no InMemEngine, apagar uma chave que não existe não é erro.
 
 <a name="InDiskEngine.Get"></a>
-### func \(\*InDiskEngine\) [Get](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_disk_db.go#L53>)
+### func \(\*InDiskEngine\) [Get](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_disk_db.go#L76>)
 
 ```go
 func (e *InDiskEngine) Get(key []byte) ([]byte, error)
 ```
 
+Get lê o valor da chave na tabela kv.
 
+Parâmetros:
+
+- key: chave buscada.
+
+Retorno:
+
+- \[\]byte: valor armazenado.
+- error: ErrKeyNotFound se a chave não existir, ou erro do SQLite.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*CommandHandler\).Handle \(handler/handler.go\), via db.DBEngine
 
 <a name="InDiskEngine.Put"></a>
-### func \(\*InDiskEngine\) [Put](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_disk_db.go#L40>)
+### func \(\*InDiskEngine\) [Put](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_disk_db.go#L52>)
 
 ```go
 func (e *InDiskEngine) Put(key []byte, value []byte) error
 ```
 
+Put grava o valor da chave na tabela kv, substituindo o anterior se ela já existir \(upsert\). Um valor nil é gravado como vazio, porque a coluna é NOT NULL.
 
+Parâmetros:
+
+- key: chave.
+- value: valor.
+
+Retorno:
+
+- error: erro devolvido pelo SQLite, se houver.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*CommandHandler\).Handle \(handler/handler.go\), via db.DBEngine
 
 <a name="InMemEngine"></a>
-## type [InMemEngine](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L41-L48>)
+## type [InMemEngine](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L104-L112>)
 
-InMemEngine agora controla a memória Ativa, a Imutável e a fila de disco
+InMemEngine controla a MemTable ativa, a fila de MemTables imutáveis e o catálogo de SSTables em disco.
 
 ```go
 type InMemEngine struct {
-    mu            sync.RWMutex
-    activeTree    *RBTree
-    immutableTree *RBTree
-    sstables      []ssTable // catálogo do disco, do mais antigo para o mais novo
-    flushCh       chan *RBTree
-    diskLookups   atomic.Int64 // quantas vezes o Get precisou abrir um SSTable
+    mu             sync.RWMutex
+    flushCond      *sync.Cond
+    activeTree     *RBTree
+    immutableTrees []*RBTree    // da mais antiga para a mais nova
+    sstables       []*ssTable   // catálogo do disco, do mais antigo para o mais novo
+    flushCh        chan *RBTree // capacidade igual a maxImmutableTables
+    diskLookups    atomic.Int64 // quantas vezes o Get precisou abrir um SSTable
 }
 ```
 
 <a name="NewInMemEngine"></a>
-### func [NewInMemEngine](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L51>)
+### func [NewInMemEngine](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L115>)
 
 ```go
 func NewInMemEngine() *InMemEngine
 ```
 
-NewInMemEngine inicializa o motor de armazenamento
+NewInMemEngine inicializa o motor de armazenamento LSM\-Tree.
 
 <a name="InMemEngine.Delete"></a>
-### func \(\*InMemEngine\) [Delete](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L272>)
+### func \(\*InMemEngine\) [Delete](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L454>)
 
 ```go
 func (e *InMemEngine) Delete(key []byte) error
 ```
 
+Delete grava uma tombstone para a chave na MemTable ativa, escondendo versões mais antigas que estejam em outras camadas. A chave só some do disco na próxima compactação.
 
+Parâmetros:
+
+- key: chave a remover.
+
+Retorno:
+
+- error: erro devolvido pela RBTree \(sempre nil na implementação atual\).
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*CommandHandler\).Handle \(handler/handler.go\), via db.DBEngine
+- Chama: \(\*RBTree\).PutTombstone, \(\*RBTree\).Len, \(\*InMemEngine\).maybeRotateMemTable
 
 <a name="InMemEngine.Get"></a>
-### func \(\*InMemEngine\) [Get](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L228>)
+### func \(\*InMemEngine\) [Get](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L387>)
 
 ```go
 func (e *InMemEngine) Get(key []byte) ([]byte, error)
 ```
 
+Get procura a chave da camada mais nova para a mais antiga: MemTable ativa, MemTables imutáveis e SSTables. A primeira camada que conhece a chave decide o resultado; uma tombstone encerra a busca com ErrKeyNotFound.
 
+Antes de abrir uma SSTable, consulta o Bloom filter dela para pular arquivos que certamente não têm a chave. As SSTables usadas ficam com uma referência durante a busca, para que a compactação não as apague no meio da leitura.
+
+Parâmetros:
+
+- key: chave buscada.
+
+Retorno:
+
+- \[\]byte: valor mais recente da chave.
+- error: ErrKeyNotFound se a chave não existir ou tiver sido removida.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*CommandHandler\).Handle \(handler/handler.go\), via db.DBEngine
+- Chama: \(\*RBTree\).Get, \(\*BloomFilter\).MightContain, FindInSSTable, \(\*ssTable\).acquire, \(\*ssTable\).release
 
 <a name="InMemEngine.Put"></a>
-### func \(\*InMemEngine\) [Put](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L206>)
+### func \(\*InMemEngine\) [Put](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L356>)
 
 ```go
 func (e *InMemEngine) Put(key []byte, value []byte) error
 ```
 
+Put grava o par na MemTable ativa e, se ela atingiu MemTableLimit, inicia a troca por uma nova.
 
+Parâmetros:
+
+- key: chave.
+- value: valor.
+
+Retorno:
+
+- error: erro devolvido pela RBTree \(sempre nil na implementação atual\).
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*CommandHandler\).Handle \(handler/handler.go\), via db.DBEngine
+- Chama: \(\*RBTree\).Put, \(\*RBTree\).Len, \(\*InMemEngine\).maybeRotateMemTable
 
 <a name="InMemEngine.compactionWorker"></a>
-### func \(\*InMemEngine\) [compactionWorker](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L136>)
+### func \(\*InMemEngine\) [compactionWorker](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L248>)
 
 ```go
 func (e *InMemEngine) compactionWorker()
 ```
 
+compactionWorker é a goroutine que, a cada 100 ms, junta todas as SSTables em uma só quando há 3 ou mais.
 
+Para cada chave fica só a versão mais nova, e as tombstones são descartadas. O arquivo compactado recebe o timestamp do mais novo dos arquivos juntados mais 1, para manter a ordem por nome. O catálogo é trocado sob lock e os arquivos antigos são apagados quando nenhuma leitura em andamento os usa mais.
+
+Fluxo de chamadas:
+
+- Iniciada por: NewInMemEngine
+- Chama: ReadAllFromSSTable, WriteSSTable, NewBloomFilter, newSSTableEntry, \(\*ssTable\).markDeletedAndRelease
 
 <a name="InMemEngine.flushWorker"></a>
-### func \(\*InMemEngine\) [flushWorker](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L108>)
+### func \(\*InMemEngine\) [flushWorker](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L210>)
 
 ```go
 func (e *InMemEngine) flushWorker()
 ```
 
+flushWorker é a goroutine que grava em disco as MemTables imutáveis recebidas por flushCh, uma de cada vez e na ordem em que ficaram cheias.
 
+Para cada árvore: lê os pares em ordem, monta o Bloom filter, grava o arquivo sstable\_\<timestamp\>.data, adiciona o arquivo ao catálogo, tira a árvore da lista de imutáveis e acorda as escritas que esperavam espaço. Se a gravação falhar, a árvore sai da lista mesmo assim e os dados dela se perdem.
+
+Fluxo de chamadas:
+
+- Iniciada por: NewInMemEngine
+- Chama: \(\*RBTree\).GetAllInOrder, NewBloomFilter, WriteSSTable, newSSTableEntry
+
+<a name="InMemEngine.maybeRotateMemTable"></a>
+### func \(\*InMemEngine\) [maybeRotateMemTable](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L326>)
+
+```go
+func (e *InMemEngine) maybeRotateMemTable(fullTree *RBTree)
+```
+
+maybeRotateMemTable troca a MemTable cheia por uma nova e a envia ao flushWorker.
+
+Se já houver maxImmutableTables árvores esperando o flush, espera em flushCond até o disco liberar espaço, o que segura as escritas quando o disco não acompanha. Se outra goroutine já tiver feito a troca, não faz nada.
+
+Parâmetros:
+
+- fullTree: a MemTable que atingiu MemTableLimit.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).Put, \(\*InMemEngine\).Delete
 
 <a name="KVPair"></a>
-## type [KVPair](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L22-L26>)
+## type [KVPair](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L28-L32>)
 
 KVPair é a struct usada pelo rbtree.go e sstable.go
 
@@ -1046,18 +1651,32 @@ type KVPair struct {
 ```
 
 <a name="ReadAllFromSSTable"></a>
-### func [ReadAllFromSSTable](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L146>)
+### func [ReadAllFromSSTable](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L221>)
 
 ```go
 func ReadAllFromSSTable(filepath string) ([]KVPair, error)
 ```
 
+ReadAllFromSSTable lê todos os registros do arquivo, incluindo tombstones. Chaves e valores são copiados, então não dependem do buffer de leitura.
 
+Parâmetros:
+
+- filepath: caminho do arquivo SSTable.
+
+Retorno:
+
+- \[\]KVPair: pares na ordem do arquivo.
+- error: erro de leitura ou de formato.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).compactionWorker \(in\_memory\_db.go\)
+- Chama: readSSTableDataSection, forEachPair
 
 <a name="Node"></a>
-## type [Node](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L15-L23>)
+## type [Node](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L22-L30>)
 
-
+Node representa um nó individual da Árvore Rubro\-Negra armazenando um par chave\-valor, sua cor, ponteiros estruturais e a flag de remoção lógica.
 
 ```go
 type Node struct {
@@ -1119,110 +1738,239 @@ func (e *PureMemEngine) Put(key []byte, value []byte) error
 Put copia chave e valor antes de guardar: o HAMT guarda os slices como vêm, e quem chama pode reaproveitar o buffer \(ex.: o leitor da conexão\).
 
 <a name="RBTree"></a>
-## type [RBTree](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L25-L29>)
+## type [RBTree](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L37-L42>)
 
+RBTree implementa uma Árvore Rubro\-Negra thread\-safe utilizada como MemTable ativa e imutável pelo InMemEngine.
 
+Mantém as chaves em ordem lexicográfica para permitir flush ordenado em arquivos SSTable e protege acessos concorrentes com sync.RWMutex.
 
 ```go
 type RBTree struct {
-    Root *Node
-    mu   sync.RWMutex
-    Size int
+    Root  *Node
+    mu    sync.RWMutex
+    Size  int
+    count atomic.Int64
 }
 ```
 
 <a name="NewRBTree"></a>
-### func [NewRBTree](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L31>)
+### func [NewRBTree](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L51>)
 
 ```go
 func NewRBTree() *RBTree
 ```
 
+NewRBTree inicializa e devolve uma Árvore Rubro\-Negra vazia.
 
+Retorno:
+
+- \*RBTree: instância pronta para receber inserções e leituras concorrentes.
+
+Fluxo de chamadas:
+
+- Chamada por: NewInMemEngine, \(\*InMemEngine\).Put, \(\*InMemEngine\).Delete \(in\_memory\_db.go\)
 
 <a name="RBTree.Get"></a>
-### func \(\*RBTree\) [Get](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L35>)
+### func \(\*RBTree\) [Get](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L69>)
 
 ```go
 func (t *RBTree) Get(key []byte) ([]byte, error)
 ```
 
+Get busca o valor associado à chave na árvore sob lock compartilhado de leitura.
 
+Caso a chave exista mas esteja marcada como Tombstone, retorna errTombstone para sinalizar ao InMemEngine que a busca não deve continuar nas camadas mais antigas.
+
+Parâmetros:
+
+- key: identificador binário da chave buscada.
+
+Retorno:
+
+- \[\]byte: valor armazenado para a chave.
+- error: nil se encontrada; errTombstone se removida logicamente; ErrKeyNotFound se ausente.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).Get \(in\_memory\_db.go\)
 
 <a name="RBTree.GetAllInOrder"></a>
-### func \(\*RBTree\) [GetAllInOrder](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L189>)
+### func \(\*RBTree\) [GetAllInOrder](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L313>)
 
 ```go
 func (t *RBTree) GetAllInOrder() []KVPair
 ```
 
+GetAllInOrder extrai todos os pares da árvore em ordem lexicográfica crescente de chaves sob lock de leitura, retornando cópias isoladas prontas para gravação em SSTable.
 
+Retorno:
+
+- \[\]KVPair: slice ordenado com todos os pares \(incluindo Tombstones\).
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).flushWorker \(in\_memory\_db.go\)
+- Chama: \(\*RBTree\).inOrderTraversal
+
+<a name="RBTree.Len"></a>
+### func \(\*RBTree\) [Len](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L96>)
+
+```go
+func (t *RBTree) Len() int
+```
+
+Len devolve o número de chaves na árvore, contando as tombstones. A leitura é atômica e não usa o lock da árvore.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).Put, \(\*InMemEngine\).Delete \(in\_memory\_db.go\)
 
 <a name="RBTree.Put"></a>
-### func \(\*RBTree\) [Put](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L57>)
+### func \(\*RBTree\) [Put](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L113>)
 
 ```go
 func (t *RBTree) Put(key []byte, value []byte) error
 ```
 
+Put insere um novo par chave\-valor na árvore ou atualiza uma chave existente, limpando eventual marcação de Tombstone anterior.
 
+Parâmetros:
+
+- key: identificador binário da chave.
+- value: dados binários a serem armazenados.
+
+Retorno:
+
+- error: sempre nil na implementação atual.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).Put \(in\_memory\_db.go\)
+- Chama: \(\*RBTree\).putInternal
 
 <a name="RBTree.PutTombstone"></a>
-### func \(\*RBTree\) [PutTombstone](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L61>)
+### func \(\*RBTree\) [PutTombstone](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L132>)
 
 ```go
 func (t *RBTree) PutTombstone(key []byte) error
 ```
 
+PutTombstone registra uma marcação lógica de exclusão \(Tombstone\) para a chave informada, com valor nil.
 
+Na arquitetura LSM\-Tree, exclusões não apagam nós fisicamente da MemTable para garantir que versões antigas da mesma chave em SSTables de disco sejam ocultadas.
+
+Parâmetros:
+
+- key: identificador binário da chave a ser marcada como removida.
+
+Retorno:
+
+- error: sempre nil na implementação atual.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).Delete \(in\_memory\_db.go\)
+- Chama: \(\*RBTree\).putInternal
 
 <a name="RBTree.inOrderTraversal"></a>
-### func \(\*RBTree\) [inOrderTraversal](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L200>)
+### func \(\*RBTree\) [inOrderTraversal](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L334>)
 
 ```go
 func (t *RBTree) inOrderTraversal(node *Node, result *[]KVPair)
 ```
 
+inOrderTraversal percorre a subárvore recursivamente em ordem \(esquerda, nó, direita\), clonando os slices de chave e valor de cada nó para evitar compartilhamento de memória.
 
+Parâmetros:
+
+- node: raiz da subárvore atual.
+- result: ponteiro para o slice acumulador onde os KVPair ordenados são anexados.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*RBTree\).GetAllInOrder e recursivamente por \(\*RBTree\).inOrderTraversal \(rbtree.go\)
+- Chama: \(\*RBTree\).inOrderTraversal
 
 <a name="RBTree.insertFixup"></a>
-### func \(\*RBTree\) [insertFixup](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L109>)
+### func \(\*RBTree\) [insertFixup](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L206>)
 
 ```go
 func (t *RBTree) insertFixup(z *Node)
 ```
 
+insertFixup restaura as propriedades da Árvore Rubro\-Negra após a inserção de um novo nó vermelho, tratando os casos de tio vermelho \(recoloração\) e tio preto \(rotações simples e duplas\) e garantindo que a raiz permaneça preta.
 
+Parâmetros:
+
+- z: ponteiro para o nó recém\-inserido a partir do qual o balanceamento sobe.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*RBTree\).putInternal \(rbtree.go\)
+- Chama: \(\*RBTree\).leftRotate, \(\*RBTree\).rightRotate
 
 <a name="RBTree.leftRotate"></a>
-### func \(\*RBTree\) [leftRotate](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L153>)
+### func \(\*RBTree\) [leftRotate](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L259>)
 
 ```go
 func (t *RBTree) leftRotate(x *Node)
 ```
 
+leftRotate executa uma rotação à esquerda em torno do nó x, promovendo seu filho direito e preservando a ordenação da Árvore Binária de Busca.
 
+Parâmetros:
+
+- x: nó pivô da rotação \(deve possuir filho direito não nulo\).
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*RBTree\).insertFixup \(rbtree.go\)
+- Chama: nenhuma função externa
 
 <a name="RBTree.putInternal"></a>
-### func \(\*RBTree\) [putInternal](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L65>)
+### func \(\*RBTree\) [putInternal](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L151>)
 
 ```go
 func (t *RBTree) putInternal(key, value []byte, isTombstone bool) error
 ```
 
+putInternal realiza a inserção padrão em Árvore Binária de Busca sob lock exclusivo, atualizando o nó em caso de chave já existente ou inserindo um novo nó vermelho e disparando o rebalanceamento via insertFixup.
 
+Parâmetros:
+
+- key: identificador binário da chave.
+- value: valor associado \(nil quando isTombstone é true\).
+- isTombstone: indica se a entrada representa uma remoção lógica.
+
+Retorno:
+
+- error: sempre nil na implementação atual.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*RBTree\).Put, \(\*RBTree\).PutTombstone \(rbtree.go\)
+- Chama: bytes.Compare, \(\*RBTree\).insertFixup
 
 <a name="RBTree.rightRotate"></a>
-### func \(\*RBTree\) [rightRotate](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L171>)
+### func \(\*RBTree\) [rightRotate](<https://github.com/rmxvrelease/ramdb/blob/master/db/rbtree.go#L286>)
 
 ```go
 func (t *RBTree) rightRotate(x *Node)
 ```
 
+rightRotate executa uma rotação à direita em torno do nó x, promovendo seu filho esquerdo e preservando a ordenação da Árvore Binária de Busca.
 
+Parâmetros:
+
+- x: nó pivô da rotação \(deve possuir filho esquerdo não nulo\).
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*RBTree\).insertFixup \(rbtree.go\)
+- Chama: nenhuma função externa
 
 <a name="hamtChild"></a>
-## type [hamtChild](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L47-L50>)
+## type [hamtChild](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L51-L54>)
 
 hamtChild é uma subárvore \(node\) ou uma folha \(leaf\), nunca os dois.
 
@@ -1234,7 +1982,7 @@ type hamtChild struct {
 ```
 
 <a name="hamtLeaf"></a>
-## type [hamtLeaf](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L55-L58>)
+## type [hamtLeaf](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L59-L62>)
 
 hamtLeaf guarda as chaves com exatamente o mesmo hash de 64 bits. Quase sempre é uma só; mais de uma só acontece em colisão total, quando não sobram bits para separá\-las.
 
@@ -1246,7 +1994,7 @@ type hamtLeaf struct {
 ```
 
 <a name="hamtNode"></a>
-## type [hamtNode](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L41-L44>)
+## type [hamtNode](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L45-L48>)
 
 hamtNode guarda só os filhos que existem. O bit i do bitmap diz se o filho de índice i existe; a posição dele em children é a quantidade de bits ligados abaixo de i \(popcount\).
 
@@ -1258,7 +2006,7 @@ type hamtNode struct {
 ```
 
 <a name="hamtNode.delete"></a>
-### func \(\*hamtNode\) [delete](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L212>)
+### func \(\*hamtNode\) [delete](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L229>)
 
 ```go
 func (n *hamtNode) delete(h uint64, shift uint, key []byte) bool
@@ -1267,7 +2015,7 @@ func (n *hamtNode) delete(h uint64, shift uint, key []byte) bool
 delete devolve true se a chave existia. Na volta da recursão, um nó que ficou com uma única folha é trocado por ela, para que a árvore não guarde caminhos que não separam mais nada.
 
 <a name="hamtNode.put"></a>
-### func \(\*hamtNode\) [put](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L169>)
+### func \(\*hamtNode\) [put](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L186>)
 
 ```go
 func (n *hamtNode) put(h uint64, shift uint, key, value []byte) bool
@@ -1276,16 +2024,16 @@ func (n *hamtNode) put(h uint64, shift uint, key, value []byte) bool
 put devolve true se a chave é nova e false se só atualizou o valor.
 
 <a name="hamtNode.removeSlot"></a>
-### func \(\*hamtNode\) [removeSlot](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L248>)
+### func \(\*hamtNode\) [removeSlot](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L266>)
 
 ```go
 func (n *hamtNode) removeSlot(bit uint32, pos int)
 ```
 
-
+removeSlot apaga o filho na posição pos e desliga o bit correspondente no bitmap.
 
 <a name="hamtNode.slot"></a>
-### func \(\*hamtNode\) [slot](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L162>)
+### func \(\*hamtNode\) [slot](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L179>)
 
 ```go
 func (n *hamtNode) slot(h uint64, shift uint) (bit uint32, pos int)
@@ -1294,9 +2042,9 @@ func (n *hamtNode) slot(h uint64, shift uint) (bit uint32, pos int)
 slot calcula o bit do filho neste nível e a posição dele em children.
 
 <a name="hamtPair"></a>
-## type [hamtPair](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L60-L63>)
+## type [hamtPair](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L65-L68>)
 
-
+hamtPair é um par chave\-valor guardado em uma folha.
 
 ```go
 type hamtPair struct {
@@ -1306,9 +2054,9 @@ type hamtPair struct {
 ```
 
 <a name="hamtShard"></a>
-## type [hamtShard](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L26-L30>)
+## type [hamtShard](<https://github.com/rmxvrelease/ramdb/blob/master/db/hamt.go#L28-L32>)
 
-
+hamtShard é uma sub\-árvore independente do HAMT, com o próprio lock e a contagem de chaves que guarda.
 
 ```go
 type hamtShard struct {
@@ -1319,25 +2067,118 @@ type hamtShard struct {
 ```
 
 <a name="ssTable"></a>
-## type [ssTable](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L35-L38>)
+## type [ssTable](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L48-L53>)
 
-ssTable é uma entrada do catálogo em RAM: um arquivo no disco e o filtro das chaves dele.
+ssTable é uma entrada do catálogo em RAM com contagem de referências para evitar que a compactação remova um arquivo enquanto um Get concorrente ainda o lê.
 
 ```go
 type ssTable struct {
-    path   string
-    filter *BloomFilter
+    path    string
+    filter  *BloomFilter
+    refs    atomic.Int32
+    deleted atomic.Bool
 }
 ```
 
 <a name="loadSSTables"></a>
-### func [loadSSTables](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L66>)
+### func [loadSSTables](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L130>)
 
 ```go
-func loadSSTables() []ssTable
+func loadSSTables() []*ssTable
 ```
 
-loadSSTables encontra os SSTables deixados por execuções anteriores e remonta o filtro de cada um. Os filtros ficam só na RAM: gravados em texto puro, deixariam qualquer um testar se uma chave existe no banco sem precisar da chave AES.
+loadSSTables encontra os SSTables deixados por execuções anteriores e remonta o filtro de Bloom de cada um em RAM.
+
+<a name="newSSTableEntry"></a>
+### func [newSSTableEntry](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L67>)
+
+```go
+func newSSTableEntry(path string, filter *BloomFilter) *ssTable
+```
+
+newSSTableEntry cria a entrada do catálogo para um arquivo SSTable, já com a referência pertencente ao próprio catálogo.
+
+Parâmetros:
+
+- path: caminho do arquivo.
+- filter: Bloom filter com as chaves do arquivo.
+
+Retorno:
+
+- \*ssTable: entrada com contagem de referências igual a 1.
+
+Fluxo de chamadas:
+
+- Chamada por: loadSSTables, \(\*InMemEngine\).flushWorker, \(\*InMemEngine\).compactionWorker
+
+<a name="ssTable.acquire"></a>
+### func \(\*ssTable\) [acquire](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L78>)
+
+```go
+func (t *ssTable) acquire()
+```
+
+acquire registra uma leitura em andamento, impedindo que o arquivo seja apagado até o release correspondente.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).Get
+
+<a name="ssTable.markDeletedAndRelease"></a>
+### func \(\*ssTable\) [markDeletedAndRelease](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L98>)
+
+```go
+func (t *ssTable) markDeletedAndRelease()
+```
+
+markDeletedAndRelease marca o arquivo para remoção e libera a referência do catálogo. O arquivo é apagado assim que a última leitura em andamento terminar.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).compactionWorker
+
+<a name="ssTable.release"></a>
+### func \(\*ssTable\) [release](<https://github.com/rmxvrelease/ramdb/blob/master/db/in_memory_db.go#L87>)
+
+```go
+func (t *ssTable) release()
+```
+
+release libera uma referência. Se era a última e o arquivo já foi marcado como apagado pela compactação, remove o arquivo do disco.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*InMemEngine\).Get, \(\*ssTable\).markDeletedAndRelease
+
+<a name="sstableIndexEntry"></a>
+## type [sstableIndexEntry](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L21-L24>)
+
+sstableIndexEntry é uma entrada do índice esparso da SSTable: a chave do primeiro registro de um bloco e o offset desse registro no arquivo.
+
+```go
+type sstableIndexEntry struct {
+    key    []byte
+    offset int64
+}
+```
+
+<a name="readIndex"></a>
+### func [readIndex](<https://github.com/rmxvrelease/ramdb/blob/master/db/sstable.go#L316>)
+
+```go
+func readIndex(f *os.File, indexOffset, fileSize int64) ([]sstableIndexEntry, error)
+```
+
+readIndex lê o índice esparso, que fica entre indexOffset e o rodapé.
+
+Retorno:
+
+- \[\]sstableIndexEntry: entradas em ordem crescente de chave.
+- error: erro de leitura ou índice truncado.
+
+Fluxo de chamadas:
+
+- Chamada por: FindInSSTable
 
 # handler
 
@@ -1356,9 +2197,9 @@ import "ramdb/handler"
 
 
 <a name="ByteResponse"></a>
-## type [ByteResponse](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L12-L15>)
+## type [ByteResponse](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L14-L17>)
 
-
+ByteResponse é a resposta devolvida pelo CommandHandler e implementa server.Response: Data é o corpo em caso de sucesso, Error o motivo da falha.
 
 ```go
 type ByteResponse struct {
@@ -1368,27 +2209,27 @@ type ByteResponse struct {
 ```
 
 <a name="ByteResponse.Fail"></a>
-### func \(ByteResponse\) [Fail](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L17>)
+### func \(ByteResponse\) [Fail](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L20>)
 
 ```go
 func (r ByteResponse) Fail() error
 ```
 
-
+Fail devolve o erro da resposta, ou nil se ela foi bem\-sucedida.
 
 <a name="ByteResponse.RawData"></a>
-### func \(ByteResponse\) [RawData](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L21>)
+### func \(ByteResponse\) [RawData](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L25>)
 
 ```go
 func (r ByteResponse) RawData() []byte
 ```
 
-
+RawData devolve o corpo da resposta bem\-sucedida.
 
 <a name="CommandHandler"></a>
-## type [CommandHandler](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L25-L28>)
+## type [CommandHandler](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L31-L34>)
 
-
+CommandHandler interpreta os comandos recebidos pelo servidor e os aplica ao motor de armazenamento, registrando as escritas no AOF.
 
 ```go
 type CommandHandler struct {
@@ -1398,22 +2239,56 @@ type CommandHandler struct {
 ```
 
 <a name="New"></a>
-### func [New](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L30>)
+### func [New](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L47>)
 
 ```go
 func New(db db.DBEngine, a *aof.AOF) *CommandHandler
 ```
 
+New cria um CommandHandler.
 
+Parâmetros:
+
+- db: motor de armazenamento que recebe os comandos.
+- a: log de escritas; pode ser nil para não registrar nada.
+
+Retorno:
+
+- \*CommandHandler: handler cujo método Handle é passado ao server.Server.
+
+Fluxo de chamadas:
+
+- Chamada por: run\_server \(cmd/ramdb/main.go\)
 
 <a name="CommandHandler.Handle"></a>
-### func \(\*CommandHandler\) [Handle](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L37>)
+### func \(\*CommandHandler\) [Handle](<https://github.com/rmxvrelease/ramdb/blob/master/handler/handler.go#L74>)
 
 ```go
 func (h *CommandHandler) Handle(r server.Request) server.Response
 ```
 
+Handle executa um comando e devolve a resposta.
 
+O corpo é dividido por espaços; o nome do comando não diferencia maiúsculas de minúsculas. Comandos aceitos:
+
+- SET \<chave\> \<valor\>: grava o valor \(que pode conter espaços\) e responde OK.
+- GET \<chave\>: responde o valor, ou erro se a chave não existir.
+- DEL \<chave\>: remove a chave e responde OK, mesmo se ela não existia.
+
+SET e DEL bem\-sucedidos são registrados no AOF. Comandos vazios, desconhecidos ou com argumentos faltando viram resposta de erro.
+
+Parâmetros:
+
+- r: requisição decodificada pelo servidor.
+
+Retorno:
+
+- server.Response: um ByteResponse com o resultado ou o erro.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*Server\).handleConnection \(server/server.go\), como RequestHandleCallback
+- Chama: db.DBEngine \(Put, Get, Delete\), \(\*AOF\).Append
 
 # server
 
@@ -1424,6 +2299,7 @@ import "ramdb/server"
 ## Index
 
 - [func encodeResponse\(r Response\) \[\]byte](<#encodeResponse>)
+- [func frameResponse\(request\_id uint32, body \[\]byte\) \[\]byte](<#frameResponse>)
 - [func gotoMessageStart\(reader \*bfreader.BufferedReader\[byte\]\) error](<#gotoMessageStart>)
 - [type Request](<#Request>)
   - [func parseRequest\(reader \*bfreader.BufferedReader\[byte\], max\_msg\_length int\) \(Request, error\)](<#parseRequest>)
@@ -1435,16 +2311,29 @@ import "ramdb/server"
 
 
 <a name="encodeResponse"></a>
-## func [encodeResponse](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L36>)
+## func [encodeResponse](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L51>)
 
 ```go
 func encodeResponse(r Response) []byte
 ```
 
+encodeResponse transforma a resposta no corpo enviado ao cliente: RawData em caso de sucesso ou "ERRO: \<mensagem\>" em caso de falha.
 
+Fluxo de chamadas:
+
+- Chamada por: \(\*Server\).handleConnection
+
+<a name="frameResponse"></a>
+## func [frameResponse](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L65>)
+
+```go
+func frameResponse(request_id uint32, body []byte) []byte
+```
+
+frameResponse monta a resposta no mesmo formato das requisições: padding \[0x1 x4\] \+ tamanho do corpo \(uint32 LE\) \+ id da requisição \(uint32 LE\) \+ corpo. Assim o cliente sabe onde a resposta termina e pode reutilizar a conexão. O id 0 é reservado para mensagens do próprio servidor \(ex: "full"\).
 
 <a name="gotoMessageStart"></a>
-## func [gotoMessageStart](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L47>)
+## func [gotoMessageStart](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L74>)
 
 ```go
 func gotoMessageStart(reader *bfreader.BufferedReader[byte]) error
@@ -1453,9 +2342,9 @@ func gotoMessageStart(reader *bfreader.BufferedReader[byte]) error
 lê de byte a byte do buffer até encontrar a sequência \[b01, b01, b01, b01\]
 
 <a name="Request"></a>
-## type [Request](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L26-L29>)
+## type [Request](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L34-L37>)
 
-
+Request é uma requisição já decodificada: o id enviado pelo cliente, que volta na resposta, e o corpo com o comando.
 
 ```go
 type Request struct {
@@ -1465,18 +2354,33 @@ type Request struct {
 ```
 
 <a name="parseRequest"></a>
-### func [parseRequest](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L66>)
+### func [parseRequest](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L107>)
 
 ```go
 func parseRequest(reader *bfreader.BufferedReader[byte], max_msg_length int) (Request, error)
 ```
 
+parseRequest lê uma requisição completa do fluxo: procura o padding, lê o cabeçalho \(tamanho e id\) e então o corpo.
 
+Parâmetros:
+
+- reader: leitor com buffer sobre a conexão.
+- max\_msg\_length: tamanho máximo aceito para o corpo.
+
+Retorno:
+
+- Request: requisição decodificada.
+- error: erro de leitura \(incluindo prazo esgotado e EOF\), cabeçalho incompleto ou corpo maior que o limite.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*Server\).handleConnection
+- Chama: gotoMessageStart, \(\*BufferedReader\).ReadExact
 
 <a name="Response"></a>
-## type [Response](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L31-L34>)
+## type [Response](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L41-L44>)
 
-
+Response é o resultado de uma requisição. Se Fail devolver um erro, o cliente recebe "ERRO: \<mensagem\>"; senão, recebe RawData.
 
 ```go
 type Response interface {
@@ -1486,9 +2390,15 @@ type Response interface {
 ```
 
 <a name="Server"></a>
-## type [Server](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L18-L24>)
+## type [Server](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L24-L30>)
 
+Server é o servidor TCP do RamDB. Os campos são a configuração:
 
+- ListenAddress: endereço em que escuta \(ex: ":8000"\).
+- MaxConnections: número de goroutines de atendimento, e portanto de clientes conectados ao mesmo tempo.
+- MessageMaxSize: tamanho máximo aceito para o corpo de uma requisição.
+- RequestHandleCallback: função que executa cada requisição.
+- BenchmarkClient: destino dos relatórios de métricas; pode ser nil.
 
 ```go
 type Server struct {
@@ -1501,31 +2411,62 @@ type Server struct {
 ```
 
 <a name="Server.StartServing"></a>
-### func \(\*Server\) [StartServing](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L133>)
+### func \(\*Server\) [StartServing](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L207>)
 
 ```go
 func (serv *Server) StartServing() error
 ```
 
+StartServing escuta em ListenAddress e entrega cada conexão aceita a um worker livre. Se todos estiverem ocupados, responde "full" com id 0 e fecha a conexão.
 
+Só retorna se não conseguir abrir a porta; erros de Accept são registrados no log e ignorados.
+
+Retorno:
+
+- error: erro de net.Listen.
+
+Fluxo de chamadas:
+
+- Chamada por: run\_server \(cmd/ramdb/main.go\)
+- Chama: \(\*Server\).initializeConnectionPool, frameResponse
 
 <a name="Server.handleConnection"></a>
-### func \(\*Server\) [handleConnection](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L96>)
+### func \(\*Server\) [handleConnection](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L149>)
 
 ```go
 func (serv *Server) handleConnection(conn net.Conn)
 ```
 
+handleConnection atende as requisições de uma conexão, uma de cada vez, até o cliente fechar a conexão ou ficar 3 segundos sem enviar nada.
 
+Para cada requisição: decodifica, chama RequestHandleCallback, envia a resposta com o mesmo id e reporta os tempos ao BenchmarkClient. Erros de decodificação ou de envio são registrados no log e a conexão continua.
+
+Parâmetros:
+
+- conn: conexão aceita; é fechada ao final.
+
+Fluxo de chamadas:
+
+- Chamada por: goroutines criadas em \(\*Server\).initializeConnectionPool
+- Chama: parseRequest, RequestHandleCallback, encodeResponse, frameResponse, \(\*BenchmarkClient\).ReportRequest
 
 <a name="Server.initializeConnectionPool"></a>
-### func \(\*Server\) [initializeConnectionPool](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L121>)
+### func \(\*Server\) [initializeConnectionPool](<https://github.com/rmxvrelease/ramdb/blob/master/server/server.go#L183>)
 
 ```go
 func (serv *Server) initializeConnectionPool() chan net.Conn
 ```
 
+initializeConnectionPool inicia MaxConnections goroutines que esperam conexões num canal sem buffer e atendem uma de cada vez.
 
+Retorno:
+
+- chan net.Conn: canal para entregar conexões aos workers. Um envio só é aceito se algum worker estiver livre.
+
+Fluxo de chamadas:
+
+- Chamada por: \(\*Server\).StartServing
+- Chama: \(\*Server\).handleConnection \(nas goroutines\)
 
 # bufferedreader
 
@@ -1544,9 +2485,11 @@ import "ramdb/utils/buffered_reader"
 
 
 <a name="BufferedReader"></a>
-## type [BufferedReader](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L9-L14>)
+## type [BufferedReader](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L17-L22>)
 
+BufferedReader lê de um Reader guardando em buffer o que sobrar de cada leitura, para que leituras pequenas \(como as do protocolo do servidor\) não virem uma chamada à fonte cada.
 
+Os dados disponíveis ficam em buffer\[pos:data\_end\]. Não é seguro para uso concorrente.
 
 ```go
 type BufferedReader[T any] struct {
@@ -1558,25 +2501,40 @@ type BufferedReader[T any] struct {
 ```
 
 <a name="New"></a>
-### func [New](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L16>)
+### func [New](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L28>)
 
 ```go
 func New[T any](reader Reader[T], buffer_size int) BufferedReader[T]
 ```
 
+New cria um BufferedReader sobre reader com um buffer de buffer\_size elementos.
 
+Fluxo de chamadas:
+
+- Chamada por: \(\*Server\).handleConnection \(server/server.go\)
 
 <a name="BufferedReader[T].Read"></a>
-### func \(\*BufferedReader\[T\]\) [Read](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L49>)
+### func \(\*BufferedReader\[T\]\) [Read](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L76>)
 
 ```go
 func (reader *BufferedReader[T]) Read(buf []T) (int, error)
 ```
 
+Read preenche buf com o que estiver no buffer e, se não bastar, faz uma única leitura da fonte pedindo o que falta mais o suficiente para encher o buffer de novo.
 
+Como io.Reader, pode devolver menos elementos que len\(buf\); use ReadExact para exigir o buffer completo.
+
+Parâmetros:
+
+- buf: destino dos dados.
+
+Retorno:
+
+- int: quantos elementos foram copiados para buf.
+- error: erro devolvido pela fonte, se houver.
 
 <a name="BufferedReader[T].ReadExact"></a>
-### func \(\*BufferedReader\[T\]\) [ReadExact](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L31>)
+### func \(\*BufferedReader\[T\]\) [ReadExact](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L45>)
 
 ```go
 func (reader *BufferedReader[T]) ReadExact(buf []T) (int, error)
@@ -1585,18 +2543,18 @@ func (reader *BufferedReader[T]) ReadExact(buf []T) (int, error)
 ReadExact preenche buf por completo, repetindo Read ate acabar. Se buf for preenchido por inteiro, não levanta erro \(mesmo que a última leitura tenha acabado em EOF\).
 
 <a name="BufferedReader[T].numOfBufferedBytes"></a>
-### func \(\*BufferedReader\[T\]\) [numOfBufferedBytes](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L25>)
+### func \(\*BufferedReader\[T\]\) [numOfBufferedBytes](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L39>)
 
 ```go
 func (reader *BufferedReader[T]) numOfBufferedBytes() int
 ```
 
-
+numOfBufferedBytes devolve quantos elementos já lidos da fonte ainda não foram entregues.
 
 <a name="Reader"></a>
-## type [Reader](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L5-L7>)
+## type [Reader](<https://github.com/rmxvrelease/ramdb/blob/master/utils/buffered_reader/buffered_reader.go#L7-L9>)
 
-
+Reader é a fonte de dados do BufferedReader, no mesmo formato de io.Reader mas para qualquer tipo de elemento.
 
 ```go
 type Reader[T any] interface {

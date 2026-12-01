@@ -2,10 +2,18 @@ package bufferedreader
 
 import "io"
 
+// Reader é a fonte de dados do BufferedReader, no mesmo formato de io.Reader mas
+// para qualquer tipo de elemento.
 type Reader[T any] interface {
 	Read([]T) (int, error)
 }
 
+// BufferedReader lê de um Reader guardando em buffer o que sobrar de cada
+// leitura, para que leituras pequenas (como as do protocolo do servidor) não
+// virem uma chamada à fonte cada.
+//
+// Os dados disponíveis ficam em buffer[pos:data_end]. Não é seguro para uso
+// concorrente.
 type BufferedReader[T any] struct {
 	readable Reader[T]
 	buffer   []T
@@ -13,6 +21,10 @@ type BufferedReader[T any] struct {
 	data_end int
 }
 
+// New cria um BufferedReader sobre reader com um buffer de buffer_size elementos.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*Server).handleConnection (server/server.go)
 func New[T any](reader Reader[T], buffer_size int) BufferedReader[T] {
 	return BufferedReader[T]{
 		readable: reader,
@@ -22,6 +34,8 @@ func New[T any](reader Reader[T], buffer_size int) BufferedReader[T] {
 	}
 }
 
+// numOfBufferedBytes devolve quantos elementos já lidos da fonte ainda não foram
+// entregues.
 func (reader *BufferedReader[T]) numOfBufferedBytes() int {
 	return reader.data_end - reader.pos
 }
@@ -46,6 +60,19 @@ func (reader *BufferedReader[T]) ReadExact(buf []T) (int, error) {
 	return total, nil
 }
 
+// Read preenche buf com o que estiver no buffer e, se não bastar, faz uma única
+// leitura da fonte pedindo o que falta mais o suficiente para encher o buffer de
+// novo.
+//
+// Como io.Reader, pode devolver menos elementos que len(buf); use ReadExact para
+// exigir o buffer completo.
+//
+// Parâmetros:
+//   - buf: destino dos dados.
+//
+// Retorno:
+//   - int: quantos elementos foram copiados para buf.
+//   - error: erro devolvido pela fonte, se houver.
 func (reader *BufferedReader[T]) Read(buf []T) (int, error) {
 	remaining := reader.numOfBufferedBytes()
 	if len(buf) <= remaining { // Número de bytes bufferizados já é suficiente para retornar

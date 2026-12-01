@@ -19,6 +19,8 @@ const (
 	CmdDel
 )
 
+// commandNames traduz o código de comando (CmdSet, CmdGet, ...) para o nome
+// gravado nas linhas REQ do log.
 var commandNames = [...]string{
 	CmdUnknown: "UNKNOWN",
 	CmdSet:     "SET",
@@ -26,6 +28,17 @@ var commandNames = [...]string{
 	CmdDel:     "DEL",
 }
 
+// commandCode identifica o comando pela primeira palavra do corpo da requisição,
+// sem diferenciar maiúsculas de minúsculas.
+//
+// Parâmetros:
+//   - body: corpo da requisição (ex: "GET chave").
+//
+// Retorno:
+//   - uint8: CmdSet, CmdGet, CmdDel ou CmdUnknown.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*BenchmarkClient).ReportRequest
 func commandCode(body []byte) uint8 {
 	name, _, _ := bytes.Cut(bytes.TrimSpace(body), []byte(" "))
 	switch {
@@ -40,17 +53,35 @@ func commandCode(body []byte) uint8 {
 	}
 }
 
+// commandReport é o registro de uma requisição atendida: qual comando era e
+// quando foi recebida e respondida.
 type commandReport struct {
 	command   uint8
 	received  time.Time
 	responded time.Time
 }
 
+// BenchmarkClient é o lado do servidor que envia relatórios de requisição ao
+// BenchmarkService. Pode ser usado por várias goroutines ao mesmo tempo, e um
+// ponteiro nil é válido: nesse caso os relatórios são ignorados.
 type BenchmarkClient struct {
 	reqReportChan chan commandReport
 	dropped       *atomic.Int64
 }
 
+// ReportRequest envia ao BenchmarkService o relatório de uma requisição atendida.
+//
+// O envio não bloqueia: se o canal estiver cheio, o relatório é descartado e
+// contado em dropped, para que as métricas nunca atrasem as respostas.
+//
+// Parâmetros:
+//   - body: corpo da requisição, usado para identificar o comando.
+//   - received: momento em que a requisição terminou de ser lida.
+//   - responded: momento em que a resposta terminou de ser escrita.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*Server).handleConnection (server/server.go)
+//   - Chama: commandCode
 func (self *BenchmarkClient) ReportRequest(body []byte, received, responded time.Time) {
 	if self == nil {
 		return
@@ -67,12 +98,26 @@ func (self *BenchmarkClient) ReportRequest(body []byte, received, responded time
 	}
 }
 
+// BenchmarkService recebe os relatórios das requisições e os grava no arquivo de
+// log de métricas (benchmark.log), que é lido pelo ramdb-top.
 type BenchmarkService struct {
 	reqReportChan chan commandReport
 	dropped       *atomic.Int64
 	output_file   *os.File
 }
 
+// NewBenchmarkService abre (ou cria) o arquivo de métricas em modo append e
+// prepara o canal de relatórios (65536 posições).
+//
+// Parâmetros:
+//   - output_path: caminho do arquivo de log de métricas.
+//
+// Retorno:
+//   - BenchmarkService: serviço pronto para Run.
+//   - error: erro de abertura do arquivo, se houver.
+//
+// Fluxo de chamadas:
+//   - Chamada por: run_server (cmd/ramdb/main.go)
 func NewBenchmarkService(output_path string) (BenchmarkService, error) {
 	file, err := os.OpenFile(output_path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	return BenchmarkService{
@@ -82,6 +127,13 @@ func NewBenchmarkService(output_path string) (BenchmarkService, error) {
 	}, err
 }
 
+// GetBenchmarkClient devolve um BenchmarkClient ligado ao canal deste serviço.
+//
+// Retorno:
+//   - *BenchmarkClient: cliente para ser passado ao server.Server.
+//
+// Fluxo de chamadas:
+//   - Chamada por: run_server (cmd/ramdb/main.go)
 func (self BenchmarkService) GetBenchmarkClient() *BenchmarkClient {
 	return &BenchmarkClient{
 		reqReportChan: self.reqReportChan,
@@ -89,6 +141,18 @@ func (self BenchmarkService) GetBenchmarkClient() *BenchmarkClient {
 	}
 }
 
+// Run consome os relatórios e escreve o log de métricas. Roda para sempre e deve
+// ser iniciado como goroutine.
+//
+// Linhas gravadas:
+//   - REQ | recebido_µs | respondido_µs | latência_µs | COMANDO, uma por requisição.
+//   - SEC_AVG | segundo | requisições | latência_média_µs, uma por segundo com requisições.
+//   - DROPPED | segundo | quantidade, quando relatórios foram descartados.
+//
+// A escrita passa por um buffer de 64 KB, esvaziado a cada segundo.
+//
+// Fluxo de chamadas:
+//   - Iniciada por: run_server (cmd/ramdb/main.go), como goroutine
 func (self *BenchmarkService) Run() {
 
 	type secondBucket struct {

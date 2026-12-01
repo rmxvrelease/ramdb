@@ -15,6 +15,12 @@ import (
 	"time"
 )
 
+// Server é o servidor TCP do RamDB. Os campos são a configuração:
+//   - ListenAddress: endereço em que escuta (ex: ":8000").
+//   - MaxConnections: número de goroutines de atendimento, e portanto de clientes conectados ao mesmo tempo.
+//   - MessageMaxSize: tamanho máximo aceito para o corpo de uma requisição.
+//   - RequestHandleCallback: função que executa cada requisição.
+//   - BenchmarkClient: destino dos relatórios de métricas; pode ser nil.
 type Server struct {
 	ListenAddress         string
 	MaxConnections        int
@@ -23,16 +29,25 @@ type Server struct {
 	BenchmarkClient       *benchmarks.BenchmarkClient
 }
 
+// Request é uma requisição já decodificada: o id enviado pelo cliente, que volta
+// na resposta, e o corpo com o comando.
 type Request struct {
 	RequestId   uint32
 	RequestBody []byte
 }
 
+// Response é o resultado de uma requisição. Se Fail devolver um erro, o cliente
+// recebe "ERRO: <mensagem>"; senão, recebe RawData.
 type Response interface {
 	Fail() error     // Indicates if  the request could be resolved correctly
 	RawData() []byte // Eu gosto de batata
 }
 
+// encodeResponse transforma a resposta no corpo enviado ao cliente: RawData em
+// caso de sucesso ou "ERRO: <mensagem>" em caso de falha.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*Server).handleConnection
 func encodeResponse(r Response) []byte {
 	// Se a resposta falhou (ex: chave não encontrada), retornamos a string do erro
 	err := r.Fail()
@@ -75,6 +90,20 @@ func gotoMessageStart(reader *bfreader.BufferedReader[byte]) error {
 	}
 }
 
+// parseRequest lê uma requisição completa do fluxo: procura o padding, lê o
+// cabeçalho (tamanho e id) e então o corpo.
+//
+// Parâmetros:
+//   - reader: leitor com buffer sobre a conexão.
+//   - max_msg_length: tamanho máximo aceito para o corpo.
+//
+// Retorno:
+//   - Request: requisição decodificada.
+//   - error: erro de leitura (incluindo prazo esgotado e EOF), cabeçalho incompleto ou corpo maior que o limite.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*Server).handleConnection
+//   - Chama: gotoMessageStart, (*BufferedReader).ReadExact
 func parseRequest(reader *bfreader.BufferedReader[byte], max_msg_length int) (Request, error) {
 	err := gotoMessageStart(reader)
 	if err != nil {
@@ -104,6 +133,19 @@ func parseRequest(reader *bfreader.BufferedReader[byte], max_msg_length int) (Re
 	}
 }
 
+// handleConnection atende as requisições de uma conexão, uma de cada vez, até o
+// cliente fechar a conexão ou ficar 3 segundos sem enviar nada.
+//
+// Para cada requisição: decodifica, chama RequestHandleCallback, envia a resposta
+// com o mesmo id e reporta os tempos ao BenchmarkClient. Erros de decodificação
+// ou de envio são registrados no log e a conexão continua.
+//
+// Parâmetros:
+//   - conn: conexão aceita; é fechada ao final.
+//
+// Fluxo de chamadas:
+//   - Chamada por: goroutines criadas em (*Server).initializeConnectionPool
+//   - Chama: parseRequest, RequestHandleCallback, encodeResponse, frameResponse, (*BenchmarkClient).ReportRequest
 func (serv *Server) handleConnection(conn net.Conn) {
 	defer conn.Close()
 	reader := bufferedreader.New(conn, 1024)
@@ -129,6 +171,15 @@ func (serv *Server) handleConnection(conn net.Conn) {
 	}
 }
 
+// initializeConnectionPool inicia MaxConnections goroutines que esperam conexões
+// num canal sem buffer e atendem uma de cada vez.
+//
+// Retorno:
+//   - chan net.Conn: canal para entregar conexões aos workers. Um envio só é aceito se algum worker estiver livre.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*Server).StartServing
+//   - Chama: (*Server).handleConnection (nas goroutines)
 func (serv *Server) initializeConnectionPool() chan net.Conn {
 	connection_channel := make(chan net.Conn)
 	for range serv.MaxConnections {
@@ -141,6 +192,18 @@ func (serv *Server) initializeConnectionPool() chan net.Conn {
 	return connection_channel
 }
 
+// StartServing escuta em ListenAddress e entrega cada conexão aceita a um worker
+// livre. Se todos estiverem ocupados, responde "full" com id 0 e fecha a conexão.
+//
+// Só retorna se não conseguir abrir a porta; erros de Accept são registrados no
+// log e ignorados.
+//
+// Retorno:
+//   - error: erro de net.Listen.
+//
+// Fluxo de chamadas:
+//   - Chamada por: run_server (cmd/ramdb/main.go)
+//   - Chama: (*Server).initializeConnectionPool, frameResponse
 func (serv *Server) StartServing() error {
 	listener, err := net.Listen("tcp", serv.ListenAddress)
 	if err != nil {

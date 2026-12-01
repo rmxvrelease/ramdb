@@ -37,6 +37,8 @@ func (e *PureMemEngine) Delete(key []byte) error {
 	return nil
 }
 
+// cloneBytes devolve uma cópia independente do slice, para que o motor não
+// compartilhe memória com quem chama.
 func cloneBytes(b []byte) []byte {
 	c := make([]byte, len(b))
 	copy(c, b)

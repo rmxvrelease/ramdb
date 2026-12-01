@@ -33,10 +33,14 @@ type counters struct {
 	acc_rt_micro atomic.Int64 // soma do round-trip de todos os requests
 }
 
+// totals é uma cópia dos contadores sem atomics, usada para imprimir e acumular
+// os números de um intervalo.
 type totals struct {
 	ok, app_err, full, net_err, acc_rt_micro int64
 }
 
+// swap lê e zera todos os contadores, devolvendo o que foi contado desde a última
+// chamada.
 func (self *counters) swap() totals {
 	return totals{
 		ok:           self.ok.Swap(0),
@@ -47,6 +51,7 @@ func (self *counters) swap() totals {
 	}
 }
 
+// add soma os números de other aos de self.
 func (self *totals) add(other totals) {
 	self.ok += other.ok
 	self.app_err += other.app_err
@@ -55,6 +60,7 @@ func (self *totals) add(other totals) {
 	self.acc_rt_micro += other.acc_rt_micro
 }
 
+// sent conta todos os requests enviados, com ou sem resposta.
 func (self totals) sent() int64 {
 	return self.ok + self.app_err + self.full + self.net_err
 }
@@ -65,6 +71,8 @@ func (self totals) answered() int64 {
 	return self.ok + self.app_err
 }
 
+// String formata os totais em uma linha, com a latência média calculada só sobre
+// os requests respondidos.
 func (self totals) String() string {
 	avg := int64(0)
 	if answered := self.answered(); answered > 0 {
@@ -74,6 +82,7 @@ func (self totals) String() string {
 		self.sent(), self.ok, self.app_err, self.full, self.net_err, avg)
 }
 
+// config guarda as opções da linha de comando que os workers usam.
 type config struct {
 	addr       string
 	keys       int
@@ -83,6 +92,12 @@ type config struct {
 	del_weight int
 }
 
+// main lê as flags, inicia os workers (e, com -rate, o distribuidor de
+// permissões) e imprime os números de cada segundo até o fim da duração ou
+// Ctrl+C. No final, imprime o total e as taxas médias.
+//
+// Fluxo de chamadas:
+//   - Chama: worker (como goroutines), (*counters).swap, (*totals).add, rateLabel, durationLabel
 func main() {
 	var cfg config
 	flag.StringVar(&cfg.addr, "addr", ":8000", "endereço do servidor")
@@ -164,6 +179,23 @@ loop:
 		float64(total.answered())/elapsed.Seconds(), float64(total.sent())/elapsed.Seconds())
 }
 
+// worker envia requests em sequência até o contexto ser cancelado. Cada request
+// usa uma chave aleatória entre key-0 e key-(keys-1) e um comando sorteado pelos
+// pesos de SET, GET e DEL.
+//
+// O resultado é classificado pela mensagem de erro do client: sucesso, erro da
+// aplicação (o servidor respondeu com erro), servidor cheio ou erro de rede.
+//
+// Parâmetros:
+//   - ctx: contexto cancelado ao fim do teste.
+//   - cfg: endereço, número de chaves, tamanho dos valores e pesos dos comandos.
+//   - id: número do worker, usado como semente do gerador aleatório.
+//   - permits: com -rate, cada request espera uma permissão deste canal; nil sem limite.
+//   - stats: contadores compartilhados.
+//
+// Fluxo de chamadas:
+//   - Chamada por: main (como goroutine)
+//   - Chama: client.New, (*Client).Put, (*Client).Get, (*Client).Del
 func worker(ctx context.Context, cfg config, id uint64, permits chan struct{}, stats *counters) {
 	rng := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), id))
 	c := client.New(cfg.addr) // o client não é seguro para uso concorrente: um por worker
@@ -215,6 +247,7 @@ func worker(ctx context.Context, cfg config, id uint64, permits chan struct{}, s
 	}
 }
 
+// rateLabel descreve o valor de -rate para o cabeçalho ("sem limite" ou "N/s").
 func rateLabel(rate int) string {
 	if rate == 0 {
 		return "sem limite"
@@ -222,6 +255,7 @@ func rateLabel(rate int) string {
 	return strconv.Itoa(rate) + "/s"
 }
 
+// durationLabel descreve o valor de -d para o cabeçalho ("até Ctrl+C" ou a duração).
 func durationLabel(d time.Duration) string {
 	if d == 0 {
 		return "até Ctrl+C"

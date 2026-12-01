@@ -22,20 +22,63 @@ type Client struct {
 	reader        *bufio.Reader
 }
 
+// New cria um Client para o endereço informado. A conexão só é aberta na
+// primeira requisição.
+//
+// Parâmetros:
+//   - server_address: endereço TCP do servidor (ex: ":8000").
+//
+// Retorno:
+//   - Client: cliente pronto para uso.
+//
+// Fluxo de chamadas:
+//   - Chamada por: main (cmd/ramdb-cli), worker (cmd/ramdb-spam)
 func New(server_address string) Client {
 	return Client{
 		serverAddress: server_address,
 	}
 }
 
+// Get busca o valor de uma chave.
+//
+// Parâmetros:
+//   - key: chave buscada.
+//
+// Retorno:
+//   - []byte: valor armazenado.
+//   - error: erro de rede ou "Falha na requisição: ..." se o servidor respondeu com erro (ex: chave inexistente).
+//
+// Fluxo de chamadas:
+//   - Chama: (*Client).send
 func (client *Client) Get(key string) ([]byte, error) {
 	return client.send([]byte("GET " + key))
 }
 
+// Del remove uma chave. O servidor responde OK mesmo se a chave não existir.
+//
+// Parâmetros:
+//   - key: chave a remover.
+//
+// Retorno:
+//   - error: nil se o servidor respondeu OK.
+//
+// Fluxo de chamadas:
+//   - Chama: (*Client).send, expectOK
 func (client *Client) Del(key string) error {
 	return expectOK(client.send([]byte("DEL " + key)))
 }
 
+// Put grava o valor de uma chave (comando SET).
+//
+// Parâmetros:
+//   - key: chave a gravar; não pode conter espaços, pois o servidor separa os argumentos por espaço.
+//   - val: valor a gravar; pode conter espaços.
+//
+// Retorno:
+//   - error: nil se o servidor respondeu OK.
+//
+// Fluxo de chamadas:
+//   - Chama: (*Client).send, expectOK
 func (client *Client) Put(key string, val []byte) error {
 	body := append([]byte("SET "+key+" "), val...)
 	return expectOK(client.send(body))
@@ -139,6 +182,18 @@ func readFrame(reader *bufio.Reader) (uint32, []byte, error) {
 	return response_id, body, nil
 }
 
+// expectOK converte a resposta de SET e DEL em erro: qualquer resposta diferente
+// de "OK" vira "Falha na requisição: <resposta>".
+//
+// Parâmetros:
+//   - response: corpo da resposta.
+//   - err: erro devolvido por send, repassado se não for nil.
+//
+// Retorno:
+//   - error: nil se a resposta for exatamente "OK".
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*Client).Put, (*Client).Del
 func expectOK(response []byte, err error) error {
 	if err != nil {
 		return err
@@ -149,6 +204,11 @@ func expectOK(response []byte, err error) error {
 	return nil
 }
 
+// bytes_eq diz se dois slices têm o mesmo tamanho e os mesmos bytes
+// (equivalente a bytes.Equal).
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*Client).roundTrip, readFrame, expectOK
 func bytes_eq(a []byte, b []byte) bool {
 	if len(a) != len(b) {
 		return false

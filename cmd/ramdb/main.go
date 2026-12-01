@@ -30,6 +30,19 @@ func newEngine(name string) (db.DBEngine, func(), error) {
 	}
 }
 
+// run_server monta e inicia o servidor: cria o motor de armazenamento, o AOF, o
+// handler de comandos e o serviço de métricas, e então chama StartServing, que só
+// retorna em caso de erro.
+//
+// Parâmetros:
+//   - addr: endereço TCP em que o servidor escuta.
+//   - benchmark_output: arquivo onde as métricas são gravadas.
+//   - engine: nome do motor (lsm, pure ou sqlite).
+//   - workers: número de goroutines que atendem conexões.
+//
+// Fluxo de chamadas:
+//   - Chamada por: main
+//   - Chama: newEngine, aof.NewAOF, handler.New, benchmarks.NewBenchmarkService, (*BenchmarkService).Run, (*Server).StartServing
 func run_server(addr string, benchmark_output string, engine string, workers int) {
 	engineDB, closeEngine, err := newEngine(engine)
 	if err != nil {
@@ -66,6 +79,11 @@ func run_server(addr string, benchmark_output string, engine string, workers int
 	}
 }
 
+// main lê e valida as flags (-addr, -port, -engine, -benchmark-output e -workers)
+// e inicia o servidor. Se -port for informada, ela substitui -addr.
+//
+// Fluxo de chamadas:
+//   - Chama: run_server
 func main() {
 	addr := flag.String("addr", ":8000", "endereço em que o servidor escuta")
 	port := flag.Int("port", 0, "porta em que o servidor escuta em todas as interfaces; se informada, substitui -addr")

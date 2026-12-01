@@ -15,7 +15,13 @@ import (
 	"time"
 )
 
+// ErrKeyNotFound é devolvido por todos os motores quando a chave não existe ou
+// foi removida.
 var ErrKeyNotFound = errors.New("chave não encontrada")
+
+// errTombstone é usado internamente pelas camadas da LSM (RBTree e SSTable) para
+// avisar que a chave foi removida e que a busca não deve continuar nas camadas
+// mais antigas. InMemEngine.Get o converte em ErrKeyNotFound.
 var errTombstone = errors.New("internal: tombstone")
 
 // KVPair é a struct usada pelo rbtree.go e sstable.go
@@ -26,6 +32,9 @@ type KVPair struct {
 }
 
 const (
+	// MemTableLimit é o número de entradas a partir do qual a MemTable ativa vira
+	// imutável e é enviada para o disco. maxImmutableTables é quantas MemTables
+	// imutáveis podem esperar o flush ao mesmo tempo antes de as escritas pararem.
 	MemTableLimit      = 16384
 	maxImmutableTables = 4
 
@@ -43,22 +52,49 @@ type ssTable struct {
 	deleted atomic.Bool
 }
 
+// newSSTableEntry cria a entrada do catálogo para um arquivo SSTable, já com a
+// referência pertencente ao próprio catálogo.
+//
+// Parâmetros:
+//   - path: caminho do arquivo.
+//   - filter: Bloom filter com as chaves do arquivo.
+//
+// Retorno:
+//   - *ssTable: entrada com contagem de referências igual a 1.
+//
+// Fluxo de chamadas:
+//   - Chamada por: loadSSTables, (*InMemEngine).flushWorker, (*InMemEngine).compactionWorker
 func newSSTableEntry(path string, filter *BloomFilter) *ssTable {
 	t := &ssTable{path: path, filter: filter}
 	t.refs.Store(1) // referência pertencente ao catálogo e.sstables
 	return t
 }
 
+// acquire registra uma leitura em andamento, impedindo que o arquivo seja apagado
+// até o release correspondente.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).Get
 func (t *ssTable) acquire() {
 	t.refs.Add(1)
 }
 
+// release libera uma referência. Se era a última e o arquivo já foi marcado como
+// apagado pela compactação, remove o arquivo do disco.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).Get, (*ssTable).markDeletedAndRelease
 func (t *ssTable) release() {
 	if t.refs.Add(-1) == 0 && t.deleted.Load() {
 		os.Remove(t.path)
 	}
 }
 
+// markDeletedAndRelease marca o arquivo para remoção e libera a referência do
+// catálogo. O arquivo é apagado assim que a última leitura em andamento terminar.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).compactionWorker
 func (t *ssTable) markDeletedAndRelease() {
 	t.deleted.Store(true)
 	t.release()
@@ -123,11 +159,35 @@ func loadSSTables() []*ssTable {
 	return tables
 }
 
+// parseSSTableTimestamp extrai o timestamp em nanossegundos do nome de um arquivo
+// sstable_<timestamp>.data.
+//
+// Parâmetros:
+//   - path: caminho do arquivo.
+//
+// Retorno:
+//   - int64: o timestamp.
+//   - error: erro se o nome não seguir o padrão.
+//
+// Fluxo de chamadas:
+//   - Chamada por: loadSSTables, (*InMemEngine).compactionWorker
 func parseSSTableTimestamp(path string) (int64, error) {
 	name := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "sstable_"), ".data")
 	return strconv.ParseInt(name, 10, 64)
 }
 
+// newFilterFromKeys cria um Bloom filter dimensionado para as chaves informadas e
+// adiciona todas elas.
+//
+// Parâmetros:
+//   - keys: chaves do arquivo SSTable.
+//
+// Retorno:
+//   - *BloomFilter: filtro com taxa de falsos positivos BloomFalsePositiveRate.
+//
+// Fluxo de chamadas:
+//   - Chamada por: loadSSTables
+//   - Chama: NewBloomFilter, (*BloomFilter).Add (bloom.go)
 func newFilterFromKeys(keys [][]byte) *BloomFilter {
 	filter := NewBloomFilter(len(keys), BloomFalsePositiveRate)
 	for _, key := range keys {
@@ -136,6 +196,17 @@ func newFilterFromKeys(keys [][]byte) *BloomFilter {
 	return filter
 }
 
+// flushWorker é a goroutine que grava em disco as MemTables imutáveis recebidas
+// por flushCh, uma de cada vez e na ordem em que ficaram cheias.
+//
+// Para cada árvore: lê os pares em ordem, monta o Bloom filter, grava o arquivo
+// sstable_<timestamp>.data, adiciona o arquivo ao catálogo, tira a árvore da
+// lista de imutáveis e acorda as escritas que esperavam espaço. Se a gravação
+// falhar, a árvore sai da lista mesmo assim e os dados dela se perdem.
+//
+// Fluxo de chamadas:
+//   - Iniciada por: NewInMemEngine
+//   - Chama: (*RBTree).GetAllInOrder, NewBloomFilter, WriteSSTable, newSSTableEntry
 func (e *InMemEngine) flushWorker() {
 	for treeToFlush := range e.flushCh {
 		orderedData := treeToFlush.GetAllInOrder()
@@ -163,6 +234,17 @@ func (e *InMemEngine) flushWorker() {
 	}
 }
 
+// compactionWorker é a goroutine que, a cada 100 ms, junta todas as SSTables em
+// uma só quando há 3 ou mais.
+//
+// Para cada chave fica só a versão mais nova, e as tombstones são descartadas. O
+// arquivo compactado recebe o timestamp do mais novo dos arquivos juntados mais
+// 1, para manter a ordem por nome. O catálogo é trocado sob lock e os arquivos
+// antigos são apagados quando nenhuma leitura em andamento os usa mais.
+//
+// Fluxo de chamadas:
+//   - Iniciada por: NewInMemEngine
+//   - Chama: ReadAllFromSSTable, WriteSSTable, NewBloomFilter, newSSTableEntry, (*ssTable).markDeletedAndRelease
 func (e *InMemEngine) compactionWorker() {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -230,6 +312,17 @@ func (e *InMemEngine) compactionWorker() {
 	}
 }
 
+// maybeRotateMemTable troca a MemTable cheia por uma nova e a envia ao flushWorker.
+//
+// Se já houver maxImmutableTables árvores esperando o flush, espera em flushCond
+// até o disco liberar espaço, o que segura as escritas quando o disco não
+// acompanha. Se outra goroutine já tiver feito a troca, não faz nada.
+//
+// Parâmetros:
+//   - fullTree: a MemTable que atingiu MemTableLimit.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).Put, (*InMemEngine).Delete
 func (e *InMemEngine) maybeRotateMemTable(fullTree *RBTree) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -247,6 +340,19 @@ func (e *InMemEngine) maybeRotateMemTable(fullTree *RBTree) {
 	e.flushCh <- fullTree
 }
 
+// Put grava o par na MemTable ativa e, se ela atingiu MemTableLimit, inicia a
+// troca por uma nova.
+//
+// Parâmetros:
+//   - key: chave.
+//   - value: valor.
+//
+// Retorno:
+//   - error: erro devolvido pela RBTree (sempre nil na implementação atual).
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*CommandHandler).Handle (handler/handler.go), via db.DBEngine
+//   - Chama: (*RBTree).Put, (*RBTree).Len, (*InMemEngine).maybeRotateMemTable
 func (e *InMemEngine) Put(key []byte, value []byte) error {
 	e.mu.RLock()
 	active := e.activeTree
@@ -260,6 +366,24 @@ func (e *InMemEngine) Put(key []byte, value []byte) error {
 	return err
 }
 
+// Get procura a chave da camada mais nova para a mais antiga: MemTable ativa,
+// MemTables imutáveis e SSTables. A primeira camada que conhece a chave decide o
+// resultado; uma tombstone encerra a busca com ErrKeyNotFound.
+//
+// Antes de abrir uma SSTable, consulta o Bloom filter dela para pular arquivos
+// que certamente não têm a chave. As SSTables usadas ficam com uma referência
+// durante a busca, para que a compactação não as apague no meio da leitura.
+//
+// Parâmetros:
+//   - key: chave buscada.
+//
+// Retorno:
+//   - []byte: valor mais recente da chave.
+//   - error: ErrKeyNotFound se a chave não existir ou tiver sido removida.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*CommandHandler).Handle (handler/handler.go), via db.DBEngine
+//   - Chama: (*RBTree).Get, (*BloomFilter).MightContain, FindInSSTable, (*ssTable).acquire, (*ssTable).release
 func (e *InMemEngine) Get(key []byte) ([]byte, error) {
 	e.mu.RLock()
 	active := e.activeTree
@@ -314,6 +438,19 @@ func (e *InMemEngine) Get(key []byte) ([]byte, error) {
 	return nil, ErrKeyNotFound
 }
 
+// Delete grava uma tombstone para a chave na MemTable ativa, escondendo versões
+// mais antigas que estejam em outras camadas. A chave só some do disco na
+// próxima compactação.
+//
+// Parâmetros:
+//   - key: chave a remover.
+//
+// Retorno:
+//   - error: erro devolvido pela RBTree (sempre nil na implementação atual).
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*CommandHandler).Handle (handler/handler.go), via db.DBEngine
+//   - Chama: (*RBTree).PutTombstone, (*RBTree).Len, (*InMemEngine).maybeRotateMemTable
 func (e *InMemEngine) Delete(key []byte) error {
 	e.mu.RLock()
 	active := e.activeTree

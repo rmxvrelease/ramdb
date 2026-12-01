@@ -16,7 +16,7 @@ SPAM_D    ?= 0
 TARGET_ADDR := $(if $(PORT),:$(PORT),$(ADDR))
 SERVER_ADDR_FLAG := $(if $(PORT),-port $(PORT),-addr $(ADDR))
 
-.PHONY: all help build run cli top spam fill test test-race bench clean
+.PHONY: all help build run cli top spam fill test test-race bench docs clean
 
 all: build
 
@@ -31,6 +31,7 @@ help: ## Mostra os alvos disponíveis e variáveis configuráveis
 	$(info   make test        Executa todos os testes (go test -v ./...))
 	$(info   make test-race   Executa os testes com detector de race conditions (go test -race ./...))
 	$(info   make bench       Executa os benchmarks em ./db/... e ./benchmarks/...)
+	$(info   make docs        Regenera docs/referencia/*.md a partir dos comentários Go (gomarkdoc))
 	$(info   make clean       Remove ./bin/, *.aof, *.sst, *.log e sstable_*.data)
 	$(info )
 	$(info Variáveis configuráveis (ex: make run ENGINE=pure PORT=8001):)
@@ -65,6 +66,23 @@ test-race: ## Executa os testes com -race (requer CGO habilitado)
 
 bench: ## Executa os benchmarks de armazenamento, servidor e cliente
 	go test -run "^$$" -bench . -benchmem ./db/... ./benchmarks/...
+
+GOMARKDOC ?= go run github.com/princjef/gomarkdoc/cmd/gomarkdoc@latest
+GOMARKDOC_FLAGS := -u --repository.url https://github.com/rmxvrelease/ramdb --repository.default-branch master --repository.path /
+REF := docs/referencia
+
+docs: ## Regenera a referência da API (docs/referencia) a partir dos comentários Go
+	$(GOMARKDOC) $(GOMARKDOC_FLAGS) -o $(REF)/aof.md ./aof
+	$(GOMARKDOC) $(GOMARKDOC_FLAGS) -o $(REF)/client.md ./client
+	$(GOMARKDOC) $(GOMARKDOC_FLAGS) -o $(REF)/cmd.md ./cmd/...
+	$(GOMARKDOC) $(GOMARKDOC_FLAGS) -o $(REF)/constants.md ./constants
+	$(GOMARKDOC) $(GOMARKDOC_FLAGS) -o $(REF)/db.md ./db
+	$(GOMARKDOC) $(GOMARKDOC_FLAGS) -o $(REF)/handler.md ./handler
+	$(GOMARKDOC) $(GOMARKDOC_FLAGS) -o $(REF)/server.md ./server
+	$(GOMARKDOC) $(GOMARKDOC_FLAGS) -o $(REF)/utils.md ./utils/...
+	$(GOMARKDOC) $(GOMARKDOC_FLAGS) -o $(REF)/pacotes.md ./aof ./client ./cmd/... ./constants ./db ./handler ./server ./utils/...
+# gomarkdoc escapa "\_" duas vezes em títulos e escapa "~", que o Python-Markdown (MkDocs) não remove
+	sed -i.bak -e 's/\\\\\\_/\\_/g' -e 's/\\~/~/g' $(REF)/*.md && rm -f $(REF)/*.md.bak
 
 clean: ## Remove ./bin/, *.aof, *.sst e *.log
 ifeq ($(OS),Windows_NT)

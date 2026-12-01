@@ -21,12 +21,15 @@ import (
 	"time"
 )
 
+// secondStats guarda as métricas de um segundo lidas do log: requisições
+// atendidas, latência média em µs e relatórios descartados.
 type secondStats struct {
 	requests   int64
 	avg_micros int64
 	dropped    int64
 }
 
+// table_rows é quantos segundos, do mais recente para trás, aparecem na tabela.
 const table_rows = 15
 
 // Sequências ANSI. A tela alternativa é a mesma que top e less usam: o que é
@@ -46,6 +49,12 @@ func fatalf(format string, args ...any) {
 	log.Fatalf(format, args...)
 }
 
+// main lê as flags, entra na tela alternativa do terminal e acompanha o log de
+// métricas, redesenhando a tela conforme chegam linhas novas. Ctrl+C ou SIGTERM
+// restauram o terminal antes de sair.
+//
+// Fluxo de chamadas:
+//   - Chama: openWhenExists, parseLine, render
 func main() {
 	path_flag := flag.String("i", "benchmark.log", "caminho do log escrito pelo servidor")
 	window := flag.Int("window", 60, "quantos segundos manter na janela")
@@ -182,6 +191,19 @@ func parseLine(line string, stats map[int64]*secondStats) (int64, bool) {
 	}
 }
 
+// render monta o frame com o resumo da janela (req/s médio, latência média, pior
+// segundo e descartes), os sparklines de req/s e latência e a tabela dos últimos
+// segundos, e o desenha com draw.
+//
+// Parâmetros:
+//   - path: caminho do log, mostrado no título.
+//   - stats: métricas por segundo (timestamp Unix).
+//   - last_sec: segundo mais recente com dados; 0 se ainda não houver nenhum.
+//   - window: quantos segundos considerar.
+//
+// Fluxo de chamadas:
+//   - Chamada por: main
+//   - Chama: safeDiv, sparkline, draw
 func render(path string, stats map[int64]*secondStats, last_sec int64, window int) {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "ramdb-top — %s\n\n", path)
@@ -235,6 +257,7 @@ func draw(frame string) {
 	os.Stdout.WriteString(cursor_home + strings.ReplaceAll(frame, "\n", clear_line_end+"\n") + clear_screen_end)
 }
 
+// safeDiv divide a por b, devolvendo 0 quando b é 0.
 func safeDiv(a, b int64) int64 {
 	if b == 0 {
 		return 0

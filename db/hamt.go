@@ -23,6 +23,8 @@ type HAMT struct {
 	seed   maphash.Seed
 }
 
+// hamtShard é uma sub-árvore independente do HAMT, com o próprio lock e a
+// contagem de chaves que guarda.
 type hamtShard struct {
 	mu   sync.RWMutex
 	root hamtNode
@@ -30,6 +32,8 @@ type hamtShard struct {
 }
 
 const (
+	// hamtBitsPerLevel é quantos bits do hash cada nível consome (5 bits, 32 filhos).
+	// hamtLevelMask isola esses bits e hamtShards é o número de shards da raiz.
 	hamtBitsPerLevel = 5
 	hamtLevelMask    = 1<<hamtBitsPerLevel - 1
 	hamtShards       = 1 << hamtBitsPerLevel
@@ -57,6 +61,7 @@ type hamtLeaf struct {
 	pairs []hamtPair
 }
 
+// hamtPair é um par chave-valor guardado em uma folha.
 type hamtPair struct {
 	key   []byte
 	value []byte
@@ -68,6 +73,7 @@ func NewHAMT() *HAMT {
 	return &HAMT{seed: maphash.MakeSeed()}
 }
 
+// hash calcula o hash de 64 bits da chave com a semente deste HAMT.
 func (t *HAMT) hash(key []byte) uint64 {
 	return maphash.Bytes(t.seed, key)
 }
@@ -91,10 +97,14 @@ func (t *HAMT) Len() int {
 	return total
 }
 
+// Get devolve o valor da chave, ou ErrKeyNotFound se ela não existir. O slice
+// devolvido é o mesmo guardado na árvore: quem precisar alterá-lo deve copiar.
 func (t *HAMT) Get(key []byte) ([]byte, error) {
 	return t.getHashed(t.hash(key), key)
 }
 
+// Put grava o valor da chave, substituindo o anterior se ela já existir. Os
+// slices são guardados sem cópia.
 func (t *HAMT) Put(key []byte, value []byte) {
 	t.putHashed(t.hash(key), key, value)
 }
@@ -107,6 +117,9 @@ func (t *HAMT) Delete(key []byte) bool {
 // As versões *Hashed recebem o hash pronto para que os testes consigam forçar
 // colisões e prefixos compartilhados.
 
+// getHashed desce pelos nós do shard, consumindo hamtBitsPerLevel bits do hash
+// por nível, até achar uma folha com o mesmo hash, e então compara as chaves.
+// Usa o lock de leitura do shard.
 func (t *HAMT) getHashed(h uint64, key []byte) ([]byte, error) {
 	s := t.shard(h)
 	s.mu.RLock()
@@ -136,6 +149,8 @@ func (t *HAMT) getHashed(h uint64, key []byte) ([]byte, error) {
 	}
 }
 
+// putHashed insere ou atualiza a chave no shard sob lock exclusivo e incrementa o
+// tamanho do shard quando a chave é nova.
 func (t *HAMT) putHashed(h uint64, key []byte, value []byte) {
 	s := t.shard(h)
 	s.mu.Lock()
@@ -146,6 +161,8 @@ func (t *HAMT) putHashed(h uint64, key []byte, value []byte) {
 	}
 }
 
+// deleteHashed remove a chave do shard sob lock exclusivo e devolve se ela
+// existia, decrementando o tamanho do shard nesse caso.
 func (t *HAMT) deleteHashed(h uint64, key []byte) bool {
 	s := t.shard(h)
 	s.mu.Lock()
@@ -245,6 +262,7 @@ func (n *hamtNode) delete(h uint64, shift uint, key []byte) bool {
 	return true
 }
 
+// removeSlot apaga o filho na posição pos e desliga o bit correspondente no bitmap.
 func (n *hamtNode) removeSlot(bit uint32, pos int) {
 	n.children = slices.Delete(n.children, pos, pos+1)
 	n.bitmap &^= bit

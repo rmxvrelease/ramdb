@@ -1,2 +1,0 @@
-matplotlib>=3.11
-reportlab>=5.1
