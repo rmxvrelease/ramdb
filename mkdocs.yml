@@ -1,0 +1,46 @@
+site_name: RamDB — Documentação
+theme:
+  name: material
+  language: pt
+  palette:
+    - scheme: slate
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Mudar para modo claro
+    - scheme: default
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Mudar para modo escuro
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - toc.integrate
+    - content.code.copy
+    - search.highlight
+
+markdown_extensions:
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - admonition
+  - pymdownx.details
+
+nav:
+  - Visão Geral: index.md
+  - Arquitetura: arquitetura.md
+  - Fluxo de Chamadas: chamadas.md
+  - Referência de Funções:
+      - AOF: referencia/aof.md
+      - Client: referencia/client.md
+      - Cmd: referencia/cmd.md
+      - Constants: referencia/constants.md
+      - DB: referencia/db.md
+      - Handler: referencia/handler.md
+      - Server: referencia/server.md
+      - Utils: referencia/utils.md

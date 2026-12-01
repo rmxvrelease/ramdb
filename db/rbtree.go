@@ -3,15 +3,22 @@ package db
 import (
 	"bytes"
 	"sync"
+	"sync/atomic"
 )
 
+// Color representa a cor de um nó na Árvore Rubro-Negra (Red ou Black),
+// usada para manter o balanceamento O(log n) após inserções.
 type Color bool
 
 const (
-	Red   Color = true
+	// Red identifica um nó vermelho na Árvore Rubro-Negra.
+	Red Color = true
+	// Black identifica um nó preto na Árvore Rubro-Negra.
 	Black Color = false
 )
 
+// Node representa um nó individual da Árvore Rubro-Negra armazenando um par
+// chave-valor, sua cor, ponteiros estruturais e a flag de remoção lógica.
 type Node struct {
 	Key       []byte
 	Value     []byte
@@ -22,16 +29,43 @@ type Node struct {
 	Tombstone bool
 }
 
+// RBTree implementa uma Árvore Rubro-Negra thread-safe utilizada como MemTable
+// ativa e imutável pelo InMemEngine.
+//
+// Mantém as chaves em ordem lexicográfica para permitir flush ordenado
+// em arquivos SSTable e protege acessos concorrentes com sync.RWMutex.
 type RBTree struct {
-	Root *Node
-	mu   sync.RWMutex
-	Size int
+	Root  *Node
+	mu    sync.RWMutex
+	Size  int
+	count atomic.Int64
 }
 
+// NewRBTree inicializa e devolve uma Árvore Rubro-Negra vazia.
+//
+// Retorno:
+//   - *RBTree: instância pronta para receber inserções e leituras concorrentes.
+//
+// Fluxo de chamadas:
+//   - Chamada por: NewInMemEngine, (*InMemEngine).Put, (*InMemEngine).Delete (in_memory_db.go)
 func NewRBTree() *RBTree {
 	return &RBTree{}
 }
 
+// Get busca o valor associado à chave na árvore sob lock compartilhado de leitura.
+//
+// Caso a chave exista mas esteja marcada como Tombstone, retorna errTombstone para
+// sinalizar ao InMemEngine que a busca não deve continuar nas camadas mais antigas.
+//
+// Parâmetros:
+//   - key: identificador binário da chave buscada.
+//
+// Retorno:
+//   - []byte: valor armazenado para a chave.
+//   - error: nil se encontrada; errTombstone se removida logicamente; ErrKeyNotFound se ausente.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).Get (in_memory_db.go)
 func (t *RBTree) Get(key []byte) ([]byte, error) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -53,15 +87,61 @@ func (t *RBTree) Get(key []byte) ([]byte, error) {
 
 	return nil, ErrKeyNotFound
 }
+func (t *RBTree) Len() int {
+	return int(t.count.Load())
+}
 
+// Put insere um novo par chave-valor na árvore ou atualiza uma chave existente,
+// limpando eventual marcação de Tombstone anterior.
+//
+// Parâmetros:
+//   - key: identificador binário da chave.
+//   - value: dados binários a serem armazenados.
+//
+// Retorno:
+//   - error: sempre nil na implementação atual.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).Put (in_memory_db.go)
+//   - Chama: (*RBTree).putInternal
 func (t *RBTree) Put(key []byte, value []byte) error {
 	return t.putInternal(key, value, false)
 }
 
+// PutTombstone registra uma marcação lógica de exclusão (Tombstone) para a chave
+// informada, com valor nil.
+//
+// Na arquitetura LSM-Tree, exclusões não apagam nós fisicamente da MemTable para
+// garantir que versões antigas da mesma chave em SSTables de disco sejam ocultadas.
+//
+// Parâmetros:
+//   - key: identificador binário da chave a ser marcada como removida.
+//
+// Retorno:
+//   - error: sempre nil na implementação atual.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).Delete (in_memory_db.go)
+//   - Chama: (*RBTree).putInternal
 func (t *RBTree) PutTombstone(key []byte) error {
 	return t.putInternal(key, nil, true)
 }
 
+// putInternal realiza a inserção padrão em Árvore Binária de Busca sob lock exclusivo,
+// atualizando o nó em caso de chave já existente ou inserindo um novo nó vermelho e
+// disparando o rebalanceamento via insertFixup.
+//
+// Parâmetros:
+//   - key: identificador binário da chave.
+//   - value: valor associado (nil quando isTombstone é true).
+//   - isTombstone: indica se a entrada representa uma remoção lógica.
+//
+// Retorno:
+//   - error: sempre nil na implementação atual.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*RBTree).Put, (*RBTree).PutTombstone (rbtree.go)
+//   - Chama: bytes.Compare, (*RBTree).insertFixup
 func (t *RBTree) putInternal(key, value []byte, isTombstone bool) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -102,10 +182,21 @@ func (t *RBTree) putInternal(key, value []byte, isTombstone bool) error {
 	}
 
 	t.Size++
+	t.count.Add(1)
 	t.insertFixup(newNode)
 	return nil
 }
 
+// insertFixup restaura as propriedades da Árvore Rubro-Negra após a inserção de um
+// novo nó vermelho, tratando os casos de tio vermelho (recoloração) e tio preto
+// (rotações simples e duplas) e garantindo que a raiz permaneça preta.
+//
+// Parâmetros:
+//   - z: ponteiro para o nó recém-inserido a partir do qual o balanceamento sobe.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*RBTree).putInternal (rbtree.go)
+//   - Chama: (*RBTree).leftRotate, (*RBTree).rightRotate
 func (t *RBTree) insertFixup(z *Node) {
 	for z.Parent != nil && z.Parent.Color == Red {
 		// Se o pai de Z for o filho esquerdo do avô
@@ -150,6 +241,15 @@ func (t *RBTree) insertFixup(z *Node) {
 	t.Root.Color = Black
 }
 
+// leftRotate executa uma rotação à esquerda em torno do nó x, promovendo seu filho
+// direito e preservando a ordenação da Árvore Binária de Busca.
+//
+// Parâmetros:
+//   - x: nó pivô da rotação (deve possuir filho direito não nulo).
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*RBTree).insertFixup (rbtree.go)
+//   - Chama: nenhuma função externa
 func (t *RBTree) leftRotate(x *Node) {
 	y := x.Right
 	x.Right = y.Left
@@ -168,6 +268,15 @@ func (t *RBTree) leftRotate(x *Node) {
 	x.Parent = y
 }
 
+// rightRotate executa uma rotação à direita em torno do nó x, promovendo seu filho
+// esquerdo e preservando a ordenação da Árvore Binária de Busca.
+//
+// Parâmetros:
+//   - x: nó pivô da rotação (deve possuir filho esquerdo não nulo).
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*RBTree).insertFixup (rbtree.go)
+//   - Chama: nenhuma função externa
 func (t *RBTree) rightRotate(x *Node) {
 	y := x.Left
 	x.Left = y.Right
@@ -186,6 +295,15 @@ func (t *RBTree) rightRotate(x *Node) {
 	x.Parent = y
 }
 
+// GetAllInOrder extrai todos os pares da árvore em ordem lexicográfica crescente
+// de chaves sob lock de leitura, retornando cópias isoladas prontas para gravação em SSTable.
+//
+// Retorno:
+//   - []KVPair: slice ordenado com todos os pares (incluindo Tombstones).
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*InMemEngine).flushWorker (in_memory_db.go)
+//   - Chama: (*RBTree).inOrderTraversal
 func (t *RBTree) GetAllInOrder() []KVPair {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -197,6 +315,16 @@ func (t *RBTree) GetAllInOrder() []KVPair {
 	return result
 }
 
+// inOrderTraversal percorre a subárvore recursivamente em ordem (esquerda, nó, direita),
+// clonando os slices de chave e valor de cada nó para evitar compartilhamento de memória.
+//
+// Parâmetros:
+//   - node: raiz da subárvore atual.
+//   - result: ponteiro para o slice acumulador onde os KVPair ordenados são anexados.
+//
+// Fluxo de chamadas:
+//   - Chamada por: (*RBTree).GetAllInOrder e recursivamente por (*RBTree).inOrderTraversal (rbtree.go)
+//   - Chama: (*RBTree).inOrderTraversal
 func (t *RBTree) inOrderTraversal(node *Node, result *[]KVPair) {
 	if node == nil {
 		return

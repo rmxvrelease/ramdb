@@ -134,7 +134,7 @@ func esperarFlush(tb testing.TB, engine *InMemEngine, n int) {
 	prazo := time.Now().Add(10 * time.Second)
 	for time.Now().Before(prazo) {
 		engine.mu.RLock()
-		pronto := len(engine.sstables) == n && engine.immutableTree == nil
+		pronto := len(engine.sstables) == n && len(engine.immutableTrees) == 0
 		engine.mu.RUnlock()
 		if pronto {
 			return

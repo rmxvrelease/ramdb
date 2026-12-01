@@ -25,45 +25,73 @@ type KVPair struct {
 	Tombstone bool
 }
 
-const MemTableLimit = 4096
+const (
+	MemTableLimit      = 16384
+	maxImmutableTables = 4
 
-// BloomFalsePositiveRate é a chance de o filtro dizer "talvez" para uma chave que
-// não está no arquivo. 1% custa ~9,6 bits por chave (~4,9 KB para 4096 chaves).
-const BloomFalsePositiveRate = 0.01
+	// BloomFalsePositiveRate é a chance de o filtro dizer "talvez" para uma chave que
+	// não está no arquivo. 1% custa ~9,6 bits por chave (~19,6 KB para 16384 chaves).
+	BloomFalsePositiveRate = 0.01
+)
 
-// ssTable é uma entrada do catálogo em RAM: um arquivo no disco e o filtro das chaves dele.
+// ssTable é uma entrada do catálogo em RAM com contagem de referências para evitar
+// que a compactação remova um arquivo enquanto um Get concorrente ainda o lê.
 type ssTable struct {
-	path   string
-	filter *BloomFilter
+	path    string
+	filter  *BloomFilter
+	refs    atomic.Int32
+	deleted atomic.Bool
 }
 
-// InMemEngine agora controla a memória Ativa, a Imutável e a fila de disco
+func newSSTableEntry(path string, filter *BloomFilter) *ssTable {
+	t := &ssTable{path: path, filter: filter}
+	t.refs.Store(1) // referência pertencente ao catálogo e.sstables
+	return t
+}
+
+func (t *ssTable) acquire() {
+	t.refs.Add(1)
+}
+
+func (t *ssTable) release() {
+	if t.refs.Add(-1) == 0 && t.deleted.Load() {
+		os.Remove(t.path)
+	}
+}
+
+func (t *ssTable) markDeletedAndRelease() {
+	t.deleted.Store(true)
+	t.release()
+}
+
+// InMemEngine controla a MemTable ativa, a fila de MemTables imutáveis e o catálogo de SSTables em disco.
 type InMemEngine struct {
-	mu            sync.RWMutex
-	activeTree    *RBTree
-	immutableTree *RBTree
-	sstables      []ssTable // catálogo do disco, do mais antigo para o mais novo
-	flushCh       chan *RBTree
-	diskLookups   atomic.Int64 // quantas vezes o Get precisou abrir um SSTable
+	mu             sync.RWMutex
+	flushCond      *sync.Cond
+	activeTree     *RBTree
+	immutableTrees []*RBTree    // da mais antiga para a mais nova
+	sstables       []*ssTable   // catálogo do disco, do mais antigo para o mais novo
+	flushCh        chan *RBTree // capacidade igual a maxImmutableTables
+	diskLookups    atomic.Int64 // quantas vezes o Get precisou abrir um SSTable
 }
 
-// NewInMemEngine inicializa o motor de armazenamento
+// NewInMemEngine inicializa o motor de armazenamento LSM-Tree.
 func NewInMemEngine() *InMemEngine {
-	sstables := loadSSTables() // Removido o nextFileIndex
+	sstables := loadSSTables()
 	e := &InMemEngine{
 		activeTree: NewRBTree(),
 		sstables:   sstables,
-		flushCh:    make(chan *RBTree, 1),
+		flushCh:    make(chan *RBTree, maxImmutableTables),
 	}
+	e.flushCond = sync.NewCond(&e.mu)
 	go e.compactionWorker()
-	go e.flushWorker() // Removido o argumento
+	go e.flushWorker()
 	return e
 }
 
 // loadSSTables encontra os SSTables deixados por execuções anteriores e remonta o
-// filtro de cada um. Os filtros ficam só na RAM: gravados em texto puro, deixariam
-// qualquer um testar se uma chave existe no banco sem precisar da chave AES.
-func loadSSTables() []ssTable {
+// filtro de Bloom de cada um em RAM.
+func loadSSTables() []*ssTable {
 	paths, _ := filepath.Glob("sstable_*.data")
 
 	type file struct {
@@ -72,9 +100,7 @@ func loadSSTables() []ssTable {
 	}
 	var files []file
 	for _, path := range paths {
-		name := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "sstable_"), ".data")
-		// Usamos ParseInt com 64 bits por causa dos nanosegundos do UnixNano
-		ts, err := strconv.ParseInt(name, 10, 64)
+		ts, err := parseSSTableTimestamp(path)
 		if err != nil {
 			continue
 		}
@@ -83,7 +109,7 @@ func loadSSTables() []ssTable {
 
 	sort.Slice(files, func(i, j int) bool { return files[i].timestamp < files[j].timestamp })
 
-	var tables []ssTable
+	var tables []*ssTable
 	for _, f := range files {
 		keys, err := ReadSSTableKeys(f.path)
 		var filter *BloomFilter
@@ -92,9 +118,14 @@ func loadSSTables() []ssTable {
 		} else {
 			filter = newFilterFromKeys(keys)
 		}
-		tables = append(tables, ssTable{path: f.path, filter: filter})
+		tables = append(tables, newSSTableEntry(f.path, filter))
 	}
 	return tables
+}
+
+func parseSSTableTimestamp(path string) (int64, error) {
+	name := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "sstable_"), ".data")
+	return strconv.ParseInt(name, 10, 64)
 }
 
 func newFilterFromKeys(keys [][]byte) *BloomFilter {
@@ -107,8 +138,6 @@ func newFilterFromKeys(keys [][]byte) *BloomFilter {
 
 func (e *InMemEngine) flushWorker() {
 	for treeToFlush := range e.flushCh {
-		fmt.Printf("[Worker de Disco] Iniciando flush de %d chaves...\n", treeToFlush.Size)
-
 		orderedData := treeToFlush.GetAllInOrder()
 		filename := fmt.Sprintf("sstable_%d.data", time.Now().UnixNano())
 
@@ -120,37 +149,33 @@ func (e *InMemEngine) flushWorker() {
 		err := WriteSSTable(orderedData, filename)
 		if err != nil {
 			fmt.Printf("[Worker de Disco - ERRO CRÍTICO] Falha ao salvar %s: %v\n", filename, err)
-		} else {
-			fmt.Printf("[Worker de Disco] %s salvo e encriptado com sucesso!\n", filename)
 		}
 
 		e.mu.Lock()
 		if err == nil {
-			e.sstables = append(e.sstables, ssTable{path: filename, filter: filter})
+			e.sstables = append(e.sstables, newSSTableEntry(filename, filter))
 		}
-		e.immutableTree = nil
+		if len(e.immutableTrees) > 0 && e.immutableTrees[0] == treeToFlush {
+			e.immutableTrees = e.immutableTrees[1:]
+		}
+		e.flushCond.Broadcast()
 		e.mu.Unlock()
 	}
 }
 
 func (e *InMemEngine) compactionWorker() {
-
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
 	for range ticker.C {
 		e.mu.RLock()
-
 		if len(e.sstables) < 3 {
 			e.mu.RUnlock()
 			continue
 		}
-
-		tablesToCompact := make([]ssTable, len(e.sstables))
+		tablesToCompact := make([]*ssTable, len(e.sstables))
 		copy(tablesToCompact, e.sstables)
 		e.mu.RUnlock()
-
-		fmt.Printf("[Worker de Compactação] Iniciando fusão de %d arquivos antigos...\n", len(tablesToCompact))
 
 		compactedMap := make(map[string]KVPair)
 		for _, table := range tablesToCompact {
@@ -163,10 +188,9 @@ func (e *InMemEngine) compactionWorker() {
 			}
 		}
 
-		var finalPairs []KVPair
+		finalPairs := make([]KVPair, 0, len(compactedMap))
 		for _, kv := range compactedMap {
 			if !kv.Tombstone {
-
 				finalPairs = append(finalPairs, kv)
 			}
 		}
@@ -174,9 +198,15 @@ func (e *InMemEngine) compactionWorker() {
 			return bytes.Compare(finalPairs[i].Key, finalPairs[j].Key) < 0
 		})
 
-		compactedFilename := fmt.Sprintf("sstable_%d.data", time.Now().UnixNano())
-		err := WriteSSTable(finalPairs, compactedFilename)
-		if err != nil {
+		// Preserva a ordem cronológica em caso de reinicialização mesmo se um flush
+		// ocorrer em paralelo durante a compactação.
+		compactedTS := time.Now().UnixNano()
+		if lastTS, err := parseSSTableTimestamp(tablesToCompact[len(tablesToCompact)-1].path); err == nil {
+			compactedTS = lastTS + 1
+		}
+		compactedFilename := fmt.Sprintf("sstable_%d.data", compactedTS)
+
+		if err := WriteSSTable(finalPairs, compactedFilename); err != nil {
 			fmt.Println("[Worker de Compactação] Erro na escrita:", err)
 			continue
 		}
@@ -185,52 +215,68 @@ func (e *InMemEngine) compactionWorker() {
 		for _, kv := range finalPairs {
 			newFilter.Add(kv.Key)
 		}
-		newTable := ssTable{path: compactedFilename, filter: newFilter}
+		newTable := newSSTableEntry(compactedFilename, newFilter)
 
 		e.mu.Lock()
-
-		var updatedSSTables []ssTable
+		updatedSSTables := make([]*ssTable, 0, 1+len(e.sstables)-len(tablesToCompact))
 		updatedSSTables = append(updatedSSTables, newTable)
 		updatedSSTables = append(updatedSSTables, e.sstables[len(tablesToCompact):]...)
 		e.sstables = updatedSSTables
 		e.mu.Unlock()
 
 		for _, table := range tablesToCompact {
-			os.Remove(table.path)
+			table.markDeletedAndRelease()
 		}
-
-		fmt.Printf("[Worker de Compactação] 🟢 Sucesso! %d chaves vivas consolidadas. %d arquivos mortos deletados.\n", len(finalPairs), len(tablesToCompact))
 	}
 }
 
-func (e *InMemEngine) Put(key []byte, value []byte) error {
+func (e *InMemEngine) maybeRotateMemTable(fullTree *RBTree) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 
-	if e.activeTree.Size >= MemTableLimit {
-		if e.immutableTree != nil {
-			e.mu.Unlock()
-			time.Sleep(10 * time.Millisecond)
-			return e.Put(key, value)
-		}
-
-		fmt.Println("[Maestro] Limite atingido. Congelando MemTable ativa...")
-		e.immutableTree = e.activeTree
-		e.activeTree = NewRBTree()
-		e.flushCh <- e.immutableTree
+	for e.activeTree == fullTree && len(e.immutableTrees) >= maxImmutableTables {
+		e.flushCond.Wait()
 	}
 
-	currentActive := e.activeTree
-	e.mu.Unlock()
+	if e.activeTree != fullTree {
+		return
+	}
 
-	return currentActive.Put(key, value)
+	e.immutableTrees = append(e.immutableTrees, fullTree)
+	e.activeTree = NewRBTree()
+	e.flushCh <- fullTree
+}
+
+func (e *InMemEngine) Put(key []byte, value []byte) error {
+	e.mu.RLock()
+	active := e.activeTree
+	err := active.Put(key, value)
+	needFlush := active.Len() >= MemTableLimit
+	e.mu.RUnlock()
+
+	if needFlush {
+		e.maybeRotateMemTable(active)
+	}
+	return err
 }
 
 func (e *InMemEngine) Get(key []byte) ([]byte, error) {
 	e.mu.RLock()
 	active := e.activeTree
-	immutable := e.immutableTree
-	tables := e.sstables
+	immutables := make([]*RBTree, len(e.immutableTrees))
+	copy(immutables, e.immutableTrees)
+	tables := make([]*ssTable, len(e.sstables))
+	copy(tables, e.sstables)
+	for _, t := range tables {
+		t.acquire()
+	}
 	e.mu.RUnlock()
+
+	defer func() {
+		for _, t := range tables {
+			t.release()
+		}
+	}()
 
 	val, err := active.Get(key)
 	if err == nil {
@@ -240,8 +286,8 @@ func (e *InMemEngine) Get(key []byte) ([]byte, error) {
 		return nil, ErrKeyNotFound
 	}
 
-	if immutable != nil {
-		val, err = immutable.Get(key)
+	for _, imm := range slices.Backward(immutables) {
+		val, err = imm.Get(key)
 		if err == nil {
 			return val, nil
 		}
@@ -251,7 +297,6 @@ func (e *InMemEngine) Get(key []byte) ([]byte, error) {
 	}
 
 	for _, table := range slices.Backward(tables) {
-
 		if !table.filter.MightContain(key) {
 			continue
 		}
@@ -270,23 +315,14 @@ func (e *InMemEngine) Get(key []byte) ([]byte, error) {
 }
 
 func (e *InMemEngine) Delete(key []byte) error {
-	e.mu.Lock()
+	e.mu.RLock()
+	active := e.activeTree
+	err := active.PutTombstone(key)
+	needFlush := active.Len() >= MemTableLimit
+	e.mu.RUnlock()
 
-	if e.activeTree.Size >= MemTableLimit {
-		if e.immutableTree != nil {
-			e.mu.Unlock()
-			time.Sleep(10 * time.Millisecond)
-			return e.Delete(key)
-		}
-
-		fmt.Println("[Maestro] Limite atingido via Delete. Congelando MemTable ativa...")
-		e.immutableTree = e.activeTree
-		e.activeTree = NewRBTree()
-		e.flushCh <- e.immutableTree
+	if needFlush {
+		e.maybeRotateMemTable(active)
 	}
-
-	currentActive := e.activeTree
-	e.mu.Unlock()
-
-	return currentActive.PutTombstone(key)
+	return err
 }

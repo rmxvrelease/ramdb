@@ -1,0 +1,1 @@
+<object data="../assets/chamadas.svg" type="image/svg+xml" width="100%"></object>
